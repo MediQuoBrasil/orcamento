@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="pt-BR" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' https://script.google.com https://script.googleusercontent.com; base-uri 'self'; form-action 'none'; object-src 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Admin · Orçamento</title>
+  <link rel="icon" href="data:,">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Outfit:wght@500;600;700;800&family=Nunito+Sans:wght@400;600;700&display=swap">
+  <link rel="stylesheet" href="../assets/css/base.css">
+  <link rel="stylesheet" href="../assets/css/app.css">
+  <link rel="stylesheet" href="../assets/css/admin.css">
+</head>
+<body>
+  <div class="ambient-blob" aria-hidden="true"></div>
+
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" id="brandMark" aria-hidden="true"></div>
+        <div>
+          <h1 class="brand-title">Construtor do orçamento</h1>
+          <div class="brand-sub" id="budgetSubtitle">Área administrativa</div>
+        </div>
+      </div>
+      <div class="topbar-spacer"></div>
+      <div class="topbar-actions">
+        <span class="sync" id="syncStatus" role="status" aria-live="polite"></span>
+        <a class="btn btn-secondary btn-sm" id="linkView" href="../"></a>
+        <button type="button" class="btn btn-secondary btn-sm" id="btnHistory"></button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btnSettings"></button>
+        <button type="button" class="btn btn-secondary btn-icon" id="themeToggle"></button>
+        <button type="button" class="btn btn-ghost btn-icon" id="btnLogout" title="Sair" aria-label="Sair"></button>
+      </div>
+    </header>
+
+    <div class="admin-wrap">
+      <div class="banner" id="demoBanner" hidden></div>
+      <section class="card builder-summary section" id="summary" aria-label="Resumo"></section>
+      <main class="builder" id="builder" aria-label="Categorias e itens"></main>
+      <div class="section">
+        <button type="button" class="new-category" id="btnNewCategory"></button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="../assets/js/admin/admin.js"></script>
+</body>
+</html>

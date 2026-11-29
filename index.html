@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="pt-BR" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' https://script.google.com https://script.googleusercontent.com; base-uri 'self'; form-action 'none'; object-src 'none'">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Orçamento</title>
+  <link rel="icon" href="data:,">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Outfit:wght@500;600;700;800&family=Nunito+Sans:wght@400;600;700&display=swap">
+  <link rel="stylesheet" href="assets/css/base.css">
+  <link rel="stylesheet" href="assets/css/app.css">
+</head>
+<body>
+  <div class="ambient-blob" aria-hidden="true"></div>
+
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" id="brandMark" aria-hidden="true"></div>
+        <div>
+          <h1 class="brand-title" id="budgetTitle">Orçamento</h1>
+          <div class="brand-sub" id="budgetSubtitle">Carregando…</div>
+        </div>
+      </div>
+      <div class="topbar-spacer"></div>
+      <div class="topbar-actions">
+        <span class="sync" id="syncStatus" role="status" aria-live="polite"></span>
+        <button type="button" class="btn btn-secondary btn-sm" id="btnIdentity"></button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btnExport"></button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btnPrint"></button>
+        <button type="button" class="btn btn-secondary btn-icon" id="themeToggle"></button>
+      </div>
+    </header>
+
+    <div class="banner" id="demoBanner" hidden></div>
+
+    <main id="main" aria-busy="true">
+      <section class="section" aria-label="Resumo">
+        <div class="kpi-grid" id="kpis"></div>
+      </section>
+
+      <section class="section charts-grid" aria-label="Gráficos">
+        <article class="card chart-card">
+          <div class="chart-head">
+            <div>
+              <div class="eyebrow">Evolução mensal</div>
+              <h2 class="card-title" id="chartMonthlyTitle">Custo por mês e categoria</h2>
+            </div>
+            <div class="segmented" id="chartScope" role="group" aria-label="Escopo do gráfico"></div>
+          </div>
+          <div class="chart-body" id="chartMonthly"></div>
+          <div class="viz-legend" id="chartLegend"></div>
+        </article>
+        <article class="card chart-card">
+          <div class="chart-head">
+            <div>
+              <div class="eyebrow">Composição</div>
+              <h2 class="card-title">Participação por categoria</h2>
+            </div>
+          </div>
+          <div class="rank-list" id="chartCategories"></div>
+        </article>
+      </section>
+
+      <section class="section insights" id="insights" aria-label="Destaques"></section>
+
+      <section class="section card table-card" aria-label="Orçamento detalhado">
+        <div class="table-toolbar" id="tableToolbar"></div>
+        <!-- Bloco fixo no topo: barra de rolagem horizontal + cabeçalho das colunas -->
+        <div class="pinned-head" id="pinnedHead">
+          <div class="hscroll" id="hScrollRail" hidden></div>
+          <div class="pinned-wrap" id="headWrap"><table class="budget-table pinned-table" id="headTable"></table></div>
+        </div>
+        <div class="table-scroll" id="tableScroll">
+          <table class="budget-table" id="budgetTable"></table>
+        </div>
+        <!-- Bloco fixo no rodapé: total do orçamento -->
+        <div class="pinned-foot" id="pinnedFoot">
+          <div class="pinned-wrap" id="footWrap"><table class="budget-table pinned-table" id="footTable"></table></div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      Valores aprovados/recusados ficam registrados no histórico com data e autor.
+    </footer>
+  </div>
+
+  <script type="module" src="assets/js/app/main.js"></script>
+</body>
+</html>
