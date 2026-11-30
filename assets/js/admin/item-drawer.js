@@ -1,6 +1,7 @@
 /**
  * @fileoverview Drawer de criação/edição de item: dados, como o custo é calculado (valor fixo,
- * headcount × valor, reajuste do valor/hora ou base + progressão), parâmetros do cálculo, 12 meses,
+ * headcount × valor, reajuste do valor/hora, base + progressão ou base + % progressivo), parâmetros do
+ * cálculo, 12 meses,
  * ferramentas de preenchimento rápido, prévia anual e justificativa.
  */
 
@@ -13,7 +14,7 @@ import {
 } from '../core/model.js';
 import {
   ITEM_TYPES, TYPE_META, TYPE_ORDER, CALC_LIMITS, isUnitPriced, convertItem, emptyMonths, normalizeMonth,
-  recomputeMonths, monthCost, hourlyTotals, hourlyRateDiff, weeklyHours,
+  recomputeMonths, monthCost, hourlyTotals, hourlyRateDiff, weeklyHours, monthPercent,
 } from '../core/calc.js';
 import { sparkBars } from '../core/charts.js';
 import { pushLayer, confirmDialog, showToast } from '../core/ui.js';
@@ -24,6 +25,7 @@ import { pushLayer, confirmDialog, showToast } from '../core/ui.js';
 /** @typedef {import('../core/types.js').MonthEntry} MonthEntry */
 /** @typedef {import('../core/types.js').HourlyCalc} HourlyCalc */
 /** @typedef {import('../core/types.js').ProgressionCalc} ProgressionCalc */
+/** @typedef {import('../core/types.js').PercentCalc} PercentCalc */
 
 const LIMITS = Object.freeze({ NAME: 120, DETAIL: 160, JUSTIFICATION: 2000 });
 
@@ -106,6 +108,7 @@ const openItemDrawer = ({
   const colorOf = () => (categories.find((category) => category.id === draft.categoriaId) || { cor: 1 }).cor;
   const progression = () => /** @type {ProgressionCalc} */ (draft.calculo);
   const hourly = () => /** @type {HourlyCalc} */ (draft.calculo);
+  const percent = () => /** @type {PercentCalc} */ (draft.calculo);
 
   // ─── Campos básicos ─────────────────────────────────────
   const nameInput = /** @type {HTMLInputElement} */ (h('input', {
@@ -195,6 +198,11 @@ const openItemDrawer = ({
     } else if (draft.tipo === ITEM_TYPES.PROGRESSION) {
       const baseYear = roundMoney(progression().base * 12);
       sub = `Base ${formatMoney(baseYear)}/ano + progressões ${formatMoney(roundMoney(total - baseYear))}/ano`;
+    } else if (draft.tipo === ITEM_TYPES.PERCENT) {
+      const baseYear = roundMoney(percent().base * 12);
+      const first = monthPercent(draft.meses[0].qtd);
+      const last = monthPercent(draft.meses[11].qtd);
+      sub = `Base ${formatMoney(baseYear)}/ano + aumentos ${formatMoney(roundMoney(total - baseYear))}/ano · Jan +${formatQuantity(first)}% → Dez +${formatQuantity(last)}%`;
     }
     clear(preview).append(
       h(
@@ -405,6 +413,70 @@ const openItemDrawer = ({
   };
 
   /**
+   * Grade do base + % progressivo: uma linha por mês com o percentual de aumento sobre a base.
+   * @returns {HTMLElement} Tabela.
+   */
+  const renderPercentGrid = () => {
+    const calc = percent();
+    const totalCell = h('td', { class: 'num prog-cost' });
+    const increaseCell = h('td', { class: 'num' });
+    const refreshTotals = () => {
+      const total = itemYearTotal(draft);
+      totalCell.textContent = formatMoney(total);
+      increaseCell.textContent = `+${formatMoney(roundMoney(total - calc.base * 12))}`;
+    };
+    const body = h('tbody', {}, MONTHS_SHORT.map((label, index) => {
+      const increase = h('td', { class: 'num' });
+      const cost = h('td', { class: 'num prog-cost' });
+      const paint = () => {
+        const month = draft.meses[index];
+        increase.textContent = `+${formatMoney(roundMoney(month.valor - calc.base))}`;
+        cost.textContent = formatMoney(month.valor);
+      };
+      paint();
+      const key = `${index}:pct`;
+      const input = numberInput({
+        value: monthPercent(draft.meses[index].qtd),
+        key,
+        money: false,
+        className: 'input-qty',
+        label: `Percentual de aumento sobre a base em ${MONTHS_LONG[index]}`,
+        onValue: (value) => {
+          if (value > CALC_LIMITS.MAX_PERCENT) {
+            invalid.add(key);
+            input.classList.add('is-invalid');
+            return;
+          }
+          draft.meses[index] = normalizeMonth({ qtd: [value] }, draft.tipo, calc);
+          paint();
+          refreshTotals();
+          renderPreview();
+        },
+      });
+      return h('tr', {}, h('th', { scope: 'row', text: label }), h('td', {}, input), increase, cost);
+    }));
+    refreshTotals();
+    return h(
+      'div',
+      { class: 'prog-grid-wrap' },
+      h(
+        'table',
+        { class: 'prog-grid' },
+        h('thead', {}, h(
+          'tr',
+          {},
+          h('th', { scope: 'col', text: 'Mês' }),
+          h('th', { scope: 'col' }, '% de aumento', h('small', { text: 'sobre a base' })),
+          h('th', { scope: 'col' }, 'Aumento', h('small', { text: 'R$ no mês' })),
+          h('th', { scope: 'col' }, 'Custo do mês', h('small', { text: `base ${formatMoney(calc.base)}` })),
+        )),
+        body,
+        h('tfoot', {}, h('tr', {}, h('th', { scope: 'row', text: 'Ano' }), h('td', {}), increaseCell, totalCell)),
+      ),
+    );
+  };
+
+  /**
    * Grade dos 12 meses conforme o tipo.
    * @returns {void}
    */
@@ -413,6 +485,7 @@ const openItemDrawer = ({
     let content = renderCardsGrid;
     if (draft.tipo === ITEM_TYPES.PROGRESSION) content = renderProgressionGrid;
     if (draft.tipo === ITEM_TYPES.HOURLY) content = renderHourlyGrid;
+    if (draft.tipo === ITEM_TYPES.PERCENT) content = renderPercentGrid;
     clear(grid).appendChild(content());
   }
 
@@ -424,7 +497,9 @@ const openItemDrawer = ({
   const applyToMonths = (fn) => {
     draft.meses = draft.meses.map((month, index) => {
       const next = fn({ ...month, qtd: month.qtd ? [...month.qtd] : null }, index);
-      if (draft.tipo === ITEM_TYPES.HOURLY) return normalizeMonth(next, draft.tipo, draft.calculo);
+      if (draft.tipo === ITEM_TYPES.HOURLY || draft.tipo === ITEM_TYPES.PERCENT) {
+        return normalizeMonth(next, draft.tipo, draft.calculo);
+      }
       next.valor = monthCost(next, draft);
       return next;
     });
@@ -554,16 +629,46 @@ const openItemDrawer = ({
   };
 
   /**
-   * Parâmetros do item (reajuste do valor/hora; base e progressões).
+   * Parâmetros do base + % progressivo: valor base mensal.
+   * @returns {void}
+   */
+  const renderPercentParams = () => {
+    const calc = percent();
+    params.append(h(
+      'label',
+      { class: 'field params-field' },
+      h('span', { class: 'field-label', text: 'Valor base (R$ por mês)' }),
+      numberInput({
+        value: calc.base,
+        key: 'param:base',
+        label: 'Valor base mensal',
+        placeholder: 'Ex.: 10.000,00',
+        onValue: (value) => {
+          calc.base = value;
+          recomputeMonths(draft);
+          renderGrid();
+          renderPreview();
+        },
+      }),
+      h('span', { class: 'field-hint', text: 'Ex.: quanto o serviço custa hoje por mês. O percentual de cada mês incide sempre sobre esta base (aumento linear, não composto): custo do mês = base × (1 + % do mês). Os percentuais vão na tabela abaixo.' }),
+    ));
+  };
+
+  /**
+   * Parâmetros do item (reajuste do valor/hora; base e progressões; base do % progressivo).
    * @param {?number} [focusDriver] Progressão ou profissional cujo nome recebe o foco após renderizar.
    * @returns {void}
    */
   function renderParams(focusDriver = null) {
     [...invalid].filter((key) => key.startsWith('param:')).forEach((key) => invalid.delete(key));
     clear(params);
-    params.hidden = !(draft.tipo === ITEM_TYPES.HOURLY || draft.tipo === ITEM_TYPES.PROGRESSION);
+    params.hidden = ![ITEM_TYPES.HOURLY, ITEM_TYPES.PROGRESSION, ITEM_TYPES.PERCENT].includes(draft.tipo);
     if (draft.tipo === ITEM_TYPES.HOURLY) {
       renderHourlyParams(focusDriver);
+      return;
+    }
+    if (draft.tipo === ITEM_TYPES.PERCENT) {
+      renderPercentParams();
       return;
     }
     if (draft.tipo !== ITEM_TYPES.PROGRESSION) return;
@@ -927,6 +1032,100 @@ const openItemDrawer = ({
   };
 
   /**
+   * Ferramentas do base + % progressivo: progressão aritmética do percentual ou o mesmo % em todos os meses.
+   * @returns {void}
+   */
+  const renderPercentTools = () => {
+    const startInput = /** @type {HTMLInputElement} */ (h('input', {
+      class: 'input narrow', inputmode: 'decimal', 'aria-label': 'Percentual no primeiro mês', placeholder: '5',
+    }));
+    const stepInput = /** @type {HTMLInputElement} */ (h('input', {
+      class: 'input narrow', inputmode: 'decimal', 'aria-label': 'Percentual somado por mês', placeholder: '5',
+    }));
+    const fromMonth = monthSelect(0, 'Progressão a partir do mês');
+    const flatInput = /** @type {HTMLInputElement} */ (h('input', {
+      class: 'input narrow', inputmode: 'decimal', 'aria-label': 'Percentual em todos os meses', placeholder: '0',
+    }));
+
+    /**
+     * Lê percentuais dos campos (vazio = 0; mensagem de erro se algum for inválido ou negativo).
+     * @param {HTMLInputElement[]} inputs Campos.
+     * @returns {?number[]} Percentuais.
+     */
+    const readPercents = (inputs) => {
+      const values = inputs.map((input) => parseDecimal(input.value.replace('%', '').trim() || '0'));
+      if (values.some((value) => value === null || value < 0)) {
+        showToast('Informe percentuais válidos (ex.: 5 ou 4,5).', 'error');
+        return null;
+      }
+      return values.map(roundMoney);
+    };
+    const setPercent = (month, value) => ({ ...month, qtd: [roundMoney(value)] });
+
+    tools.append(
+      h('div', { class: 'tools-title' }, icon('sparkle'), 'Preenchimento rápido'),
+      h(
+        'div',
+        { class: 'tools-row' },
+        h('span', { text: 'Começar com' }),
+        startInput,
+        h('span', { text: '% em' }),
+        fromMonth,
+        h('span', { text: 'e somar' }),
+        stepInput,
+        h('span', { text: '% por mês' }),
+        h('button', {
+          type: 'button',
+          class: 'btn btn-secondary btn-sm',
+          text: 'Aplicar progressão',
+          title: 'Ex.: começar com 5% em Janeiro e somar 5% por mês → 5%, 10%, 15% … 60% em Dezembro (os meses anteriores ficam só com a base)',
+          onClick: () => {
+            const values = readPercents([startInput, stepInput]);
+            if (!values) return;
+            const [start, step] = values;
+            const from = Number(fromMonth.value);
+            const last = roundMoney(start + step * (11 - from));
+            if (last > CALC_LIMITS.MAX_PERCENT) {
+              showToast(`O percentual de Dezembro ficaria em ${formatQuantity(last)}% (máximo ${CALC_LIMITS.MAX_PERCENT}%).`, 'error');
+              return;
+            }
+            applyToMonths((month, index) => setPercent(month, index < from ? 0 : start + step * (index - from)));
+            showToast(`${MONTHS_LONG[from]} +${formatQuantity(start)}% → Dezembro +${formatQuantity(last)}%.`, 'success');
+          },
+        }),
+      ),
+      h(
+        'div',
+        { class: 'tools-row' },
+        h('span', { text: 'ou o mesmo percentual' }),
+        flatInput,
+        h('span', { text: '% em todos os meses' }),
+        h('button', {
+          type: 'button',
+          class: 'btn btn-secondary btn-sm',
+          text: 'Aplicar a todos os meses',
+          onClick: () => {
+            const values = readPercents([flatInput]);
+            if (!values) return;
+            if (values[0] > CALC_LIMITS.MAX_PERCENT) {
+              showToast(`Máximo de ${CALC_LIMITS.MAX_PERCENT}%.`, 'error');
+              return;
+            }
+            applyToMonths((month) => setPercent(month, values[0]));
+          },
+        }),
+        h('div', { class: 'grow' }),
+        h('button', {
+          type: 'button',
+          class: 'btn btn-ghost btn-sm',
+          text: 'Zerar percentuais',
+          onClick: () => applyToMonths((month) => setPercent(month, 0)),
+        }),
+      ),
+    );
+  };
+
+  /**
    * Ferramentas de preenchimento rápido conforme o tipo.
    * @returns {void}
    */
@@ -934,6 +1133,7 @@ const openItemDrawer = ({
     clear(tools);
     if (draft.tipo === ITEM_TYPES.PROGRESSION) renderProgressionTools();
     else if (draft.tipo === ITEM_TYPES.HOURLY) renderHourlyTools();
+    else if (draft.tipo === ITEM_TYPES.PERCENT) renderPercentTools();
     else renderUnitTools();
   }
 
@@ -952,6 +1152,7 @@ const openItemDrawer = ({
           if (draft.tipo === typeId) return;
           const toProgression = typeId === ITEM_TYPES.PROGRESSION;
           const toHourly = typeId === ITEM_TYPES.HOURLY;
+          const toPercent = typeId === ITEM_TYPES.PERCENT;
           Object.assign(draft, convertItem(draft, /** @type {ItemType} */ (typeId)));
           renderTypeGroup();
           renderParams();
@@ -960,6 +1161,7 @@ const openItemDrawer = ({
           renderPreview();
           if (toProgression) showToast('Valor base preenchido com o custo de Janeiro. Ajuste a base e adicione as progressões.');
           if (toHourly) showToast('Informe os valores atual e novo da hora e adicione os profissionais com as horas semanais.');
+          if (toPercent) showToast('Valor base preenchido com o custo de Janeiro. Ajuste a base e use o preenchimento rápido para a progressão do %.');
         },
       }));
     });

@@ -299,6 +299,8 @@
 .chip-hora { color: var(--color-accent-text); background: var(--color-primary-glow); border-color: var(--color-border-hover); }
 .chip-progressao { color: #6db3f8; background: rgba(51, 140, 237, 0.1); border-color: rgba(51, 140, 237, 0.3); }
 [data-theme="light"] .chip-progressao { color: #1b64b8; }
+.chip-percentual { color: #f5b14c; background: rgba(240, 160, 40, 0.1); border-color: rgba(240, 160, 40, 0.32); }
+[data-theme="light"] .chip-percentual { color: #a3620a; }
 .sim-btn { flex-shrink: 0; color: var(--color-accent-text); }
 
 .is-editable { cursor: pointer; position: relative; }

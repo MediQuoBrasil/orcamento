@@ -1,7 +1,8 @@
 /**
  * @fileoverview Popover de edição de um mês, conforme o tipo do item:
  * valor fixo; headcount × valor unitário; as horas semanais de cada profissional (reajuste do
- * valor/hora); ou as quantidades de cada progressão (valores e parâmetros são definidos no /admin/).
+ * valor/hora); as quantidades de cada progressão; ou o percentual de aumento sobre a base (% progressivo).
+ * Valores e parâmetros (bases, valores, profissionais) são definidos no /admin/.
  * Opção de replicar para os meses seguintes.
  */
 
@@ -12,12 +13,13 @@ import {
 import { pushLayer, positionFloating } from '../core/ui.js';
 import { STATUS } from '../core/model.js';
 import {
-  ITEM_TYPES, TYPE_META, isUnitPriced, normalizeMonth, hourlyRateDiff,
+  ITEM_TYPES, TYPE_META, CALC_LIMITS, isUnitPriced, normalizeMonth, hourlyRateDiff, monthPercent,
 } from '../core/calc.js';
 
 /** @typedef {import('../core/types.js').BudgetItem} BudgetItem */
 /** @typedef {import('../core/types.js').ProgressionCalc} ProgressionCalc */
 /** @typedef {import('../core/types.js').HourlyCalc} HourlyCalc */
+/** @typedef {import('../core/types.js').PercentCalc} PercentCalc */
 
 /**
  * @typedef {Object} MonthPatch
@@ -25,7 +27,7 @@ import {
  * @property {number} [valor] Valor (fixo).
  * @property {number} [hc] Headcount.
  * @property {number} [unitario] Valor unitário.
- * @property {number[]} [qtd] Quantidades das progressões ou horas semanais dos profissionais.
+ * @property {number[]} [qtd] Quantidades das progressões, horas semanais dos profissionais ou [percentual].
  */
 
 let activeClose = null;
@@ -141,6 +143,23 @@ const buildEditor = (item, monthIndex, uid) => {
       readValues: () => {
         const qtd = fields.map((field) => parseDecimal(field.input.value));
         return qtd.some((value) => value === null) ? null : { qtd: qtd.map(roundMoney) };
+      },
+    };
+  }
+  if (item.tipo === ITEM_TYPES.PERCENT) {
+    const calc = /** @type {PercentCalc} */ (item.calculo);
+    const field = stepperField('% de aumento sobre a base', monthPercent(month.qtd), `${uid}-pct`, 'Ex.: 5 = +5% sobre a base');
+    return {
+      body: h(
+        'div',
+        { class: 'prog-editor' },
+        h('div', { class: 'prog-editor-base' }, h('span', { text: 'Valor base' }), h('strong', { text: formatMoney(calc.base) })),
+        field.wrap,
+      ),
+      sub: 'Custo = base × (1 + % do mês)',
+      readValues: () => {
+        const pct = parseDecimal(field.input.value.replace('%', ''));
+        return pct === null || pct > CALC_LIMITS.MAX_PERCENT ? null : { qtd: [roundMoney(pct)] };
       },
     };
   }

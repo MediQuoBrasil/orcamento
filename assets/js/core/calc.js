@@ -15,6 +15,7 @@ import {
 /** @typedef {import('./types.js').HourlyCalc} HourlyCalc */
 /** @typedef {import('./types.js').ProgressionCalc} ProgressionCalc */
 /** @typedef {import('./types.js').ProgressionDriver} ProgressionDriver */
+/** @typedef {import('./types.js').PercentCalc} PercentCalc */
 /** @typedef {import('./types.js').HourlyProfessional} HourlyProfessional */
 
 const MONTHS = 12;
@@ -24,10 +25,11 @@ const ITEM_TYPES = Object.freeze({
   HEADCOUNT: 'headcount',
   HOURLY: 'hora',
   PROGRESSION: 'progressao',
+  PERCENT: 'percentual',
 });
 
 const CALC_LIMITS = Object.freeze({
-  MAX_DRIVERS: 6, DRIVER_NAME: 60, MAX_PROFESSIONALS: 15, MAX_WEEKLY_HOURS: 168, MIN_WEEKS: 1, MAX_WEEKS: 5,
+  MAX_DRIVERS: 6, DRIVER_NAME: 60, MAX_PROFESSIONALS: 15, MAX_WEEKLY_HOURS: 168, MIN_WEEKS: 1, MAX_WEEKS: 5, MAX_PERCENT: 1000,
 });
 
 /** Semanas por mês usadas para converter horas semanais em horas do mês (padrão). */
@@ -78,10 +80,19 @@ const TYPE_META = Object.freeze({
     formula: 'Valor base + quantidade × valor de cada progressão',
     hint: 'Base + progressão: valor base mensal mais um valor por unidade adicional, com a quantidade de cada mês (ex.: AgendaZap R$ 314 + R$ 4,70 por profissional adicional + R$ 0,30 por serviço).',
   },
+  percentual: {
+    id: 'percentual',
+    label: 'Base + % progressivo',
+    chip: 'BASE%',
+    formula: 'Valor base × (1 + % de aumento do mês)',
+    hint: 'Base + % progressivo: valor base mensal com um percentual de aumento sobre a base em cada mês, que pode crescer mês a mês (progressão aritmética). Ex.: base R$ 10.000 com +5% por mês a partir de Janeiro → Jan R$ 10.500 (+5%), Fev R$ 11.000 (+10%) … Dez R$ 16.000 (+60%).',
+  },
 });
 
 /** Ordem de exibição no seletor. */
-const TYPE_ORDER = Object.freeze([ITEM_TYPES.FIXED, ITEM_TYPES.HEADCOUNT, ITEM_TYPES.HOURLY, ITEM_TYPES.PROGRESSION]);
+const TYPE_ORDER = Object.freeze([
+  ITEM_TYPES.FIXED, ITEM_TYPES.HEADCOUNT, ITEM_TYPES.HOURLY, ITEM_TYPES.PROGRESSION, ITEM_TYPES.PERCENT,
+]);
 
 /**
  * Indica se o valor é um tipo de cálculo conhecido.
@@ -98,11 +109,14 @@ const isItemType = (value) => TYPE_ORDER.includes(value);
 const isUnitPriced = (type) => type === ITEM_TYPES.HEADCOUNT;
 
 /**
- * Tipos com quantidades por mês em `qtd` (uma por progressão ou por profissional).
+ * Tipos com quantidades por mês em `qtd` (uma por progressão ou por profissional; no % progressivo,
+ * um único valor: o percentual de aumento sobre a base).
  * @param {ItemType} type Tipo.
- * @returns {boolean} true para progressão e hora.
+ * @returns {boolean} true para progressão, hora e % progressivo.
  */
-const usesQuantities = (type) => type === ITEM_TYPES.PROGRESSION || type === ITEM_TYPES.HOURLY;
+const usesQuantities = (type) => type === ITEM_TYPES.PROGRESSION
+  || type === ITEM_TYPES.HOURLY
+  || type === ITEM_TYPES.PERCENT;
 
 /**
  * Converte qualquer entrada em número finito não negativo arredondado a 2 casas.
@@ -141,6 +155,22 @@ const rawExtra = (drivers, qtd) => drivers.reduce(
  * @returns {number} Custo.
  */
 const progressionCost = (calc, qtd) => roundMoney((calc.base || 0) + rawExtra(calc.progressoes, qtd));
+
+/**
+ * Percentual de aumento do mês no % progressivo (`qtd[0]`).
+ * @param {?number[]} qtd Quantidades do mês.
+ * @returns {number} Percentual (ex.: 5 = +5%).
+ */
+const monthPercent = (qtd) => (qtd && qtd[0]) || 0;
+
+/**
+ * Custo de um mês do % progressivo: base × (1 + percentual / 100), arredondado uma única vez.
+ * Mesma fórmula do servidor (02_Validation.gs) e da memória de cálculo do Excel.
+ * @param {PercentCalc} calc Parâmetros.
+ * @param {?number[]} qtd Quantidades do mês ([percentual]).
+ * @returns {number} Custo.
+ */
+const percentCost = (calc, qtd) => roundMoney((calc.base || 0) * (1 + monthPercent(qtd) / 100));
 
 /**
  * Acréscimo por hora do reajuste (valor novo − valor atual, nunca negativo).
@@ -187,6 +217,9 @@ const monthCost = (month, item) => {
   if (item.tipo === ITEM_TYPES.PROGRESSION && item.calculo) {
     return progressionCost(/** @type {ProgressionCalc} */ (item.calculo), month.qtd);
   }
+  if (item.tipo === ITEM_TYPES.PERCENT && item.calculo) {
+    return percentCost(/** @type {PercentCalc} */ (item.calculo), month.qtd);
+  }
   return roundMoney(month.valor || 0);
 };
 
@@ -222,6 +255,7 @@ const normalizeCalc = (type, calc) => {
       })),
     };
   }
+  if (type === ITEM_TYPES.PERCENT) return { base: toAmount(source.base) };
   return null;
 };
 
@@ -255,6 +289,12 @@ const normalizeMonth = (month, type, calc) => {
       valor: progressionCost(progression, qtd), hc: null, unitario: null, qtd,
     };
   }
+  if (type === ITEM_TYPES.PERCENT) {
+    const qtd = [Math.min(toAmount(Array.isArray(source.qtd) ? source.qtd[0] : 0), CALC_LIMITS.MAX_PERCENT)];
+    return {
+      valor: percentCost(/** @type {PercentCalc} */ (calc), qtd), hc: null, unitario: null, qtd,
+    };
+  }
   return {
     valor: toAmount(source.valor), hc: null, unitario: null, qtd: null,
   };
@@ -269,7 +309,8 @@ const normalizeMonth = (month, type, calc) => {
 const emptyMonths = (type, calc) => Array.from({ length: MONTHS }, () => normalizeMonth({}, type, calc));
 
 /**
- * Recalcula os meses (após mudar base/valores das progressões ou valores/semanas da hora).
+ * Recalcula os meses (após mudar base/valores das progressões, a base do % progressivo ou
+ * valores/semanas da hora).
  * @param {Pick<BudgetItem, 'tipo'|'calculo'|'meses'>} item Item (mutado).
  * @returns {void}
  */
@@ -284,7 +325,8 @@ const recomputeMonths = (item) => {
 /**
  * Converte o item para outro tipo de cálculo.
  * Preserva o custo de cada mês quando possível (fixo ⇄ headcount; hora → fixo/headcount);
- * para progressão, a base parte do custo de Janeiro (sem progressões); hora começa vazio.
+ * para progressão e % progressivo, a base parte do custo de Janeiro (sem progressões / 0%);
+ * hora começa vazio.
  * @param {Pick<BudgetItem, 'tipo'|'calculo'|'meses'>} item Item atual.
  * @param {ItemType} to Novo tipo.
  * @returns {{tipo: ItemType, calculo: ItemCalc, meses: MonthEntry[]}} Dados convertidos.
@@ -297,8 +339,8 @@ const convertItem = (item, to) => {
     meses = item.meses.map((month, index) => (isUnitPriced(item.tipo)
       ? normalizeMonth(month, to, calculo)
       : normalizeMonth({ hc: 1, unitario: costs[index] }, to, calculo)));
-  } else if (to === ITEM_TYPES.PROGRESSION) {
-    if (item.tipo !== to) /** @type {ProgressionCalc} */ (calculo).base = costs[0];
+  } else if (to === ITEM_TYPES.PROGRESSION || to === ITEM_TYPES.PERCENT) {
+    if (item.tipo !== to) /** @type {ProgressionCalc|PercentCalc} */ (calculo).base = costs[0];
     meses = item.meses.map((month) => normalizeMonth(item.tipo === to ? month : {}, to, calculo));
   } else if (to === ITEM_TYPES.HOURLY) {
     meses = item.meses.map((month) => normalizeMonth(item.tipo === to ? month : {}, to, calculo));
@@ -334,6 +376,7 @@ const monthBreakdown = (item, index) => {
     return `${formatQuantity(month.hc)}${TYPE_META[item.tipo].qtySuffix} × ${formatDecimal(month.unitario)}`;
   }
   if (item.tipo === ITEM_TYPES.HOURLY) return `${formatQuantity(month.hc)} h × ${formatDecimal(month.unitario)}`;
+  if (item.tipo === ITEM_TYPES.PERCENT) return `base + ${formatQuantity(monthPercent(month.qtd))}%`;
   if (item.tipo !== ITEM_TYPES.PROGRESSION) return null;
   const { progressoes } = /** @type {ProgressionCalc} */ (item.calculo);
   if (progressoes.length === 0) return 'base';
@@ -357,6 +400,10 @@ const monthFormula = (item, index) => {
   if (item.tipo === ITEM_TYPES.HOURLY) {
     const calc = /** @type {HourlyCalc} */ (item.calculo);
     return `${formatQuantity(weeklyHours(month.qtd))} h/sem × ${formatQuantity(calc.semanasMes)} sem = ${formatQuantity(month.hc)} h × (${formatMoney(calc.valorNovo)} − ${formatMoney(calc.valorAtual)}) = ${total}`;
+  }
+  if (item.tipo === ITEM_TYPES.PERCENT) {
+    const calc = /** @type {PercentCalc} */ (item.calculo);
+    return `Base ${formatMoney(calc.base)} + ${formatQuantity(monthPercent(month.qtd))}% = ${total}`;
   }
   if (item.tipo !== ITEM_TYPES.PROGRESSION) return null;
   const calc = /** @type {ProgressionCalc} */ (item.calculo);
@@ -427,6 +474,18 @@ const calcSummary = (item) => {
       ...calc.progressoes.map((driver, index) => `${driver.nome || 'Progressão'}: ${formatMoney(driver.unitario)} × ${rangeText(item.meses.map((month) => month.qtd[index] || 0), formatQuantity)} por mês`),
     ];
   }
+  if (item.tipo === ITEM_TYPES.PERCENT) {
+    const calc = /** @type {PercentCalc} */ (item.calculo);
+    const percents = item.meses.map((month) => monthPercent(month.qtd));
+    const baseYear = roundMoney(calc.base * MONTHS);
+    const total = roundMoney(item.meses.reduce((sum, month) => sum + monthCost(month, item), 0));
+    return [
+      meta.formula,
+      `Base: ${formatMoney(calc.base)}/mês`,
+      `Aumento sobre a base: ${rangeText(percents, (value) => `${formatQuantity(value)}%`)} (Jan ${formatQuantity(percents[0])}% → Dez ${formatQuantity(percents[MONTHS - 1])}%)`,
+      `Ano: base ${formatMoney(baseYear)} + aumentos ${formatMoney(roundMoney(total - baseYear))} = ${formatMoney(total)}`,
+    ];
+  }
   return [];
 };
 
@@ -445,6 +504,8 @@ export {
   weeklyHours,
   hourlyMonthHours,
   progressionCost,
+  monthPercent,
+  percentCost,
   monthCost,
   normalizeCalc,
   normalizeMonth,
