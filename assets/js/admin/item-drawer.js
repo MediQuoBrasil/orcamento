@@ -1,7 +1,7 @@
 /**
  * @fileoverview Drawer de criação/edição de item: dados, como o custo é calculado (valor fixo,
- * headcount × valor, reajuste do valor/hora, base + progressão ou base + % progressivo), parâmetros do
- * cálculo, 12 meses,
+ * headcount × valor, reajuste do valor/hora, base + progressão, base + % progressivo ou escala de
+ * plantões), parâmetros do cálculo, 12 meses,
  * ferramentas de preenchimento rápido, prévia anual e justificativa.
  */
 
@@ -14,8 +14,17 @@ import {
 } from '../core/model.js';
 import {
   ITEM_TYPES, TYPE_META, TYPE_ORDER, CALC_LIMITS, isUnitPriced, convertItem, emptyMonths, normalizeMonth,
-  recomputeMonths, monthCost, hourlyTotals, hourlyRateDiff, weeklyHours, monthPercent,
+  recomputeMonths, monthCost, hourlyTotals, hourlyRateDiff, weeklyHours, monthPercent, plantaoTotals, brDate,
 } from '../core/calc.js';
+import {
+  DAYS, PLANTAO_LIMITS, shiftHours, isIsoDate, qtdWithShift, qtdWithoutShift, buildPlantaoQtd, scheduleSlice,
+} from '../core/plantao.js';
+import {
+  REFERENCE_SHIFTS, REFERENCE_HOLIDAYS, REFERENCE_SOS_HOURS, REFERENCE_ADDITIONAL_HOURS, christmasMonthIndex,
+} from '../core/plantao-ref.js';
+import {
+  shiftLabel, monthTabs, monthPanel, yearTable,
+} from '../core/plantao-ui.js';
 import { sparkBars } from '../core/charts.js';
 import { pushLayer, confirmDialog, showToast } from '../core/ui.js';
 
@@ -26,6 +35,7 @@ import { pushLayer, confirmDialog, showToast } from '../core/ui.js';
 /** @typedef {import('../core/types.js').HourlyCalc} HourlyCalc */
 /** @typedef {import('../core/types.js').ProgressionCalc} ProgressionCalc */
 /** @typedef {import('../core/types.js').PercentCalc} PercentCalc */
+/** @typedef {import('../core/types.js').PlantaoCalc} PlantaoCalc */
 
 const LIMITS = Object.freeze({ NAME: 120, DETAIL: 160, JUSTIFICATION: 2000 });
 
@@ -92,6 +102,38 @@ const driverName = (driver, index) => driver.nome.trim() || `Progressão ${index
 const personName = (person, index) => person.nome.trim() || `Profissional ${index + 1}`;
 
 /**
+ * Select de hora cheia (00h–23h).
+ * @param {number} selected Hora selecionada.
+ * @param {string} label Rótulo acessível.
+ * @returns {HTMLSelectElement} Select.
+ */
+const hourSelect = (selected, label) => /** @type {HTMLSelectElement} */ (h(
+  'select',
+  { class: 'select pl-hour-select', 'aria-label': label },
+  Array.from({ length: 24 }, (_, hour) => h('option', { value: String(hour), text: `${String(hour).padStart(2, '0')}h`, selected: hour === selected % 24 })),
+));
+
+/**
+ * Aplica a escala de referência (portal, 353 h/semana) ao item: plantões, feriados de 2027 (se o ano
+ * for 2027), SOS de 20 h/mês e 24 h de adicional no mês do Natal/Ano Novo.
+ * @param {BudgetItem} item Item do tipo plantao (mutado).
+ * @returns {void}
+ */
+const applyReferenceSchedule = (item) => {
+  const calc = /** @type {PlantaoCalc} */ (item.calculo);
+  calc.plantoes = REFERENCE_SHIFTS.map((shift) => ({ nome: shift.nome, inicio: shift.inicio, fim: shift.fim }));
+  if (calc.ano === 2027) calc.feriados = REFERENCE_HOLIDAYS.map((holiday) => ({ ...holiday }));
+  const christmas = christmasMonthIndex(calc.inicioVigencia);
+  const counts = REFERENCE_SHIFTS.map((shift) => [...shift.dias]);
+  item.meses = item.meses.map((_, index) => normalizeMonth(
+    { qtd: buildPlantaoQtd(counts, REFERENCE_SOS_HOURS, index === christmas ? REFERENCE_ADDITIONAL_HOURS : 0) },
+    item.tipo,
+    calc,
+    index,
+  ));
+};
+
+/**
  * Abre o drawer do item.
  * @param {DrawerOptions} options Opções.
  * @returns {void}
@@ -109,6 +151,8 @@ const openItemDrawer = ({
   const progression = () => /** @type {ProgressionCalc} */ (draft.calculo);
   const hourly = () => /** @type {HourlyCalc} */ (draft.calculo);
   const percent = () => /** @type {PercentCalc} */ (draft.calculo);
+  const plantao = () => /** @type {PlantaoCalc} */ (draft.calculo);
+  let plantaoMonthIndex = 0;
 
   // ─── Campos básicos ─────────────────────────────────────
   const nameInput = /** @type {HTMLInputElement} */ (h('input', {
@@ -203,6 +247,9 @@ const openItemDrawer = ({
       const first = monthPercent(draft.meses[0].qtd);
       const last = monthPercent(draft.meses[11].qtd);
       sub = `Base ${formatMoney(baseYear)}/ano + aumentos ${formatMoney(roundMoney(total - baseYear))}/ano · Jan +${formatQuantity(first)}% → Dez +${formatQuantity(last)}%`;
+    } else if (draft.tipo === ITEM_TYPES.PLANTAO) {
+      const totals = plantaoTotals(draft);
+      sub = `${formatQuantity(totals.horasPlantao)} h de plantão + ${formatQuantity(totals.horasSos)} h de SOS × ${formatMoney(plantao().valorHora)} + adicional ${formatMoney(totals.custoAdicional)} · média ${formatMoney(total / 12)}/mês`;
     }
     clear(preview).append(
       h(
@@ -477,6 +524,45 @@ const openItemDrawer = ({
   };
 
   /**
+   * Grade da escala de plantões: seletor de mês, relação semanal editável do mês (com SOS, adicional,
+   * memória de cálculo e curva de calor) e tabela anual.
+   * @returns {HTMLElement} Bloco.
+   */
+  const renderPlantaoGrid = () => {
+    const calc = plantao();
+    const index = plantaoMonthIndex;
+    const yearSlot = h('div', {});
+    const selectMonth = (next) => {
+      plantaoMonthIndex = next;
+      renderGrid(); // eslint-disable-line no-use-before-define
+    };
+    const paintYear = () => clear(yearSlot).appendChild(yearTable({ item: draft, selected: index, onSelect: selectMonth }));
+    paintYear();
+    return h(
+      'div',
+      { class: 'pl-admin-grid' },
+      monthTabs({ selected: index, onSelect: selectMonth }),
+      monthPanel({
+        calc,
+        qtd: draft.meses[index].qtd,
+        monthIndex: index,
+        editable: true,
+        onChange: (qtd) => {
+          draft.meses[index] = normalizeMonth({ qtd }, draft.tipo, calc, index);
+          paintYear();
+          renderPreview();
+        },
+        onValidity: (valid) => {
+          if (valid) invalid.delete(`${index}:plantao`);
+          else invalid.add(`${index}:plantao`);
+        },
+      }),
+      h('div', { class: 'pl-section-title', text: 'Resumo do ano (clique no mês para ver ou editar a escala)' }),
+      yearSlot,
+    );
+  };
+
+  /**
    * Grade dos 12 meses conforme o tipo.
    * @returns {void}
    */
@@ -486,6 +572,7 @@ const openItemDrawer = ({
     if (draft.tipo === ITEM_TYPES.PROGRESSION) content = renderProgressionGrid;
     if (draft.tipo === ITEM_TYPES.HOURLY) content = renderHourlyGrid;
     if (draft.tipo === ITEM_TYPES.PERCENT) content = renderPercentGrid;
+    if (draft.tipo === ITEM_TYPES.PLANTAO) content = renderPlantaoGrid;
     clear(grid).appendChild(content());
   }
 
@@ -497,8 +584,8 @@ const openItemDrawer = ({
   const applyToMonths = (fn) => {
     draft.meses = draft.meses.map((month, index) => {
       const next = fn({ ...month, qtd: month.qtd ? [...month.qtd] : null }, index);
-      if (draft.tipo === ITEM_TYPES.HOURLY || draft.tipo === ITEM_TYPES.PERCENT) {
-        return normalizeMonth(next, draft.tipo, draft.calculo);
+      if (draft.tipo === ITEM_TYPES.HOURLY || draft.tipo === ITEM_TYPES.PERCENT || draft.tipo === ITEM_TYPES.PLANTAO) {
+        return normalizeMonth(next, draft.tipo, draft.calculo, index);
       }
       next.valor = monthCost(next, draft);
       return next;
@@ -655,16 +742,273 @@ const openItemDrawer = ({
   };
 
   /**
-   * Parâmetros do item (reajuste do valor/hora; base e progressões; base do % progressivo).
+   * Parâmetros da escala de plantões: valor da hora, adicional, calendário (ano e início da vigência),
+   * feriados e plantões cadastrados.
+   * @param {?number} focusShift Plantão cujo nome recebe o foco após renderizar.
+   * @returns {void}
+   */
+  const renderPlantaoParams = (focusShift) => {
+    const calc = plantao();
+    const afterCalcChange = () => {
+      recomputeMonths(draft);
+      renderGrid();
+      renderPreview();
+    };
+    // Inteiro sem separador de milhar (ano "2027", dia "21"); inválido fica vermelho e bloqueia o salvar.
+    const intField = (key, value, label, min, max, apply) => {
+      const input = /** @type {HTMLInputElement} */ (h('input', {
+        class: 'input', inputmode: 'numeric', autocomplete: 'off', 'aria-label': label, value: String(value),
+      }));
+      input.addEventListener('input', () => {
+        const raw = input.value.trim();
+        const next = /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
+        const valid = Number.isInteger(next) && next >= min && next <= max;
+        input.classList.toggle('is-invalid', !valid);
+        if (!valid) {
+          invalid.add(key);
+          return;
+        }
+        invalid.delete(key);
+        apply(next);
+        afterCalcChange();
+      });
+      return input;
+    };
+    const pctInput = numberInput({
+      value: calc.adicionalPct,
+      key: 'param:adicionalPct',
+      money: false,
+      label: 'Adicional de Natal/Ano Novo (%)',
+      onValue: (value) => {
+        const valid = value <= PLANTAO_LIMITS.MAX_ADDITIONAL_PCT;
+        pctInput.classList.toggle('is-invalid', !valid);
+        if (!valid) {
+          invalid.add('param:adicionalPct');
+          return;
+        }
+        calc.adicionalPct = value;
+        afterCalcChange();
+      },
+    });
+
+    // Feriados.
+    const holidayDate = /** @type {HTMLInputElement} */ (h('input', { class: 'input', type: 'date', 'aria-label': 'Data do feriado' }));
+    const holidayName = /** @type {HTMLInputElement} */ (h('input', {
+      class: 'input', maxlength: PLANTAO_LIMITS.NAME, placeholder: 'Ex.: Tiradentes', 'aria-label': 'Nome do feriado',
+    }));
+    const holidayChips = calc.feriados.map((holiday, index) => h(
+      'span',
+      { class: 'pl-chip' },
+      h('b', { text: brDate(holiday.data) }),
+      holiday.nome,
+      h('button', {
+        type: 'button',
+        class: 'pl-chip-x',
+        'aria-label': `Remover feriado ${brDate(holiday.data)}`,
+        onClick: () => {
+          calc.feriados.splice(index, 1);
+          afterCalcChange();
+          renderParams(); // eslint-disable-line no-use-before-define
+        },
+      }, icon('x', 12)),
+    ));
+    const addHoliday = () => {
+      const date = holidayDate.value;
+      if (!isIsoDate(date)) {
+        showToast('Escolha a data do feriado.', 'error');
+        return;
+      }
+      if (calc.feriados.some((holiday) => holiday.data === date)) {
+        showToast('Essa data já está cadastrada.', 'error');
+        return;
+      }
+      if (calc.feriados.length >= PLANTAO_LIMITS.MAX_HOLIDAYS) {
+        showToast(`Máximo de ${PLANTAO_LIMITS.MAX_HOLIDAYS} feriados.`, 'error');
+        return;
+      }
+      calc.feriados.push({ data: date, nome: holidayName.value.trim() });
+      calc.feriados.sort((a, b) => a.data.localeCompare(b.data));
+      afterCalcChange();
+      renderParams(); // eslint-disable-line no-use-before-define
+    };
+
+    // Plantões.
+    const shiftRows = calc.plantoes.map((shift, index) => {
+      const nameField = /** @type {HTMLInputElement} */ (h('input', {
+        class: 'input driver-name shift-name',
+        maxlength: PLANTAO_LIMITS.NAME,
+        value: shift.nome,
+        placeholder: 'Ex.: Variável/time Leandro',
+        'aria-label': `Nome do plantão ${index + 1}`,
+      }));
+      // Atualiza o rótulo na relação semanal no lugar (sem re-renderizar e perder o foco).
+      nameField.addEventListener('input', () => {
+        shift.nome = nameField.value;
+        nameField.classList.remove('is-invalid');
+        grid.querySelectorAll(`.pl-shift-name[data-shift="${index}"]`).forEach((el) => { el.textContent = shiftLabel(shift, index); });
+      });
+      const hoursText = h('span', { class: 'pl-shift-hours', text: `${shiftHours(shift)} h` });
+      const startSelect = hourSelect(shift.inicio, `Início do plantão ${index + 1}`);
+      const endSelect = hourSelect(shift.fim, `Fim do plantão ${index + 1}`);
+      const onTime = () => {
+        shift.inicio = Number(startSelect.value);
+        shift.fim = Number(endSelect.value);
+        hoursText.textContent = `${shiftHours(shift)} h`;
+        afterCalcChange();
+      };
+      startSelect.addEventListener('change', onTime);
+      endSelect.addEventListener('change', onTime);
+      return h(
+        'div',
+        { class: 'driver-row pl-shift-row' },
+        nameField,
+        startSelect,
+        h('span', { class: 'driver-sep', text: 'a' }),
+        endSelect,
+        hoursText,
+        h('button', {
+          type: 'button',
+          class: 'icon-btn',
+          title: 'Remover plantão',
+          'aria-label': `Remover plantão ${index + 1}`,
+          onClick: () => {
+            calc.plantoes.splice(index, 1);
+            draft.meses = draft.meses.map((month) => ({ ...month, qtd: qtdWithoutShift(month.qtd, index) }));
+            afterCalcChange();
+            renderParams(); // eslint-disable-line no-use-before-define
+          },
+        }, icon('trash')),
+      );
+    });
+    const full = calc.plantoes.length >= PLANTAO_LIMITS.MAX_SHIFTS;
+
+    params.append(
+      h(
+        'div',
+        { class: 'form-row hourly-rates pl-rates' },
+        h(
+          'label',
+          { class: 'field params-field' },
+          h('span', { class: 'field-label', text: 'Valor da hora (R$)' }),
+          numberInput({
+            value: calc.valorHora, key: 'param:valorHora', label: 'Valor da hora', placeholder: 'Ex.: 100,00', onValue: (value) => { calc.valorHora = value; afterCalcChange(); },
+          }),
+          h('span', { class: 'field-hint', text: 'Vale para plantões e SOS.' }),
+        ),
+        h(
+          'label',
+          { class: 'field params-field' },
+          h('span', { class: 'field-label', text: 'Adicional Natal/Ano Novo (%)' }),
+          pctInput,
+          h('span', { class: 'field-hint', text: 'Ex.: 50 = +R$ 50/h sobre R$ 100.' }),
+        ),
+        h(
+          'label',
+          { class: 'field params-field' },
+          h('span', { class: 'field-label', text: 'Ano do calendário' }),
+          intField('param:ano', calc.ano, 'Ano do calendário', PLANTAO_LIMITS.MIN_YEAR, PLANTAO_LIMITS.MAX_YEAR, (value) => { calc.ano = value; }),
+        ),
+        h(
+          'label',
+          { class: 'field params-field' },
+          h('span', { class: 'field-label', text: 'Vigência começa no dia' }),
+          intField('param:inicioVigencia', calc.inicioVigencia, 'Dia de início da vigência', PLANTAO_LIMITS.MIN_START_DAY, PLANTAO_LIMITS.MAX_START_DAY, (value) => { calc.inicioVigencia = value; }),
+          h('span', { class: 'field-hint', text: '21 = Janeiro vai de 21/12 a 20/01; 1 = mês civil.' }),
+        ),
+      ),
+      h(
+        'div',
+        { class: 'field' },
+        h('span', { class: 'field-label', text: `Feriados (${calc.feriados.length})` }),
+        h('span', { class: 'field-hint', text: 'Em feriado roda a escala de domingo (coluna Dom/Fer). Inclua os feriados do fim do ano anterior que caem na vigência de Janeiro.' }),
+        h('div', { class: 'pl-chips' }, holidayChips.length ? holidayChips : h('span', { class: 'field-hint', text: 'Nenhum feriado cadastrado.' })),
+        h(
+          'div',
+          { class: 'tools-row pl-holiday-add' },
+          holidayDate,
+          holidayName,
+          h('button', {
+            type: 'button', class: 'btn btn-secondary btn-sm', onClick: addHoliday,
+          }, icon('plus'), 'Adicionar feriado'),
+          calc.ano === 2027 && h('button', {
+            type: 'button',
+            class: 'btn btn-ghost btn-sm',
+            text: 'Usar feriados de referência 2027',
+            title: 'Substitui a lista pelos feriados cadastrados no Portal da Transparência (inclui 24, 25 e 31/12/2026)',
+            onClick: () => {
+              calc.feriados = REFERENCE_HOLIDAYS.map((holiday) => ({ ...holiday }));
+              afterCalcChange();
+              renderParams(); // eslint-disable-line no-use-before-define
+            },
+          }),
+        ),
+      ),
+      h(
+        'div',
+        { class: 'field' },
+        h('span', { class: 'field-label', text: `Plantões (${calc.plantoes.length})` }),
+        h('span', { class: 'field-hint', text: 'Cada plantão é um horário (ex.: 19h a 07h vira o dia = 12 h). Quantos plantonistas cobrem cada plantão em cada dia da semana vai na relação abaixo, mês a mês.' }),
+        h('div', { class: 'driver-list' }, shiftRows),
+        h(
+          'div',
+          { class: 'tools-row' },
+          h('button', {
+            type: 'button',
+            class: 'btn btn-secondary btn-sm add-driver',
+            disabled: full,
+            title: full ? `Máximo de ${PLANTAO_LIMITS.MAX_SHIFTS} plantões` : 'Adicionar plantão',
+            onClick: () => {
+              const count = calc.plantoes.length;
+              calc.plantoes.push({ nome: '', inicio: 7, fim: 19 });
+              draft.meses = draft.meses.map((month) => ({ ...month, qtd: qtdWithShift(month.qtd, count) }));
+              afterCalcChange();
+              renderParams(calc.plantoes.length - 1); // eslint-disable-line no-use-before-define
+            },
+          }, icon('plus'), 'Adicionar plantão'),
+          h('button', {
+            type: 'button',
+            class: 'btn btn-ghost btn-sm',
+            text: 'Carregar escala de referência (353 h/sem)',
+            title: 'Escala do Portal da Transparência (Janeiro/2027) em todos os meses, SOS de 20 h/mês e 24 h de adicional no mês do Natal/Ano Novo',
+            onClick: async () => {
+              if (calc.plantoes.length > 0) {
+                const ok = await confirmDialog({
+                  title: 'Substituir a escala?',
+                  text: 'Os plantões, a relação de todos os meses, o SOS e o adicional serão substituídos pela escala de referência.',
+                  confirmLabel: 'Substituir',
+                });
+                if (!ok) return;
+              }
+              applyReferenceSchedule(draft);
+              renderParams(); // eslint-disable-line no-use-before-define
+              renderGrid();
+              renderPreview();
+            },
+          }),
+        ),
+      ),
+    );
+    if (focusShift !== null) {
+      const target = /** @type {?HTMLInputElement} */ (params.querySelectorAll('.shift-name')[focusShift]);
+      if (target) target.focus();
+    }
+  };
+
+  /**
+   * Parâmetros do item (reajuste do valor/hora; base e progressões; base do % progressivo; escala de plantões).
    * @param {?number} [focusDriver] Progressão ou profissional cujo nome recebe o foco após renderizar.
    * @returns {void}
    */
   function renderParams(focusDriver = null) {
     [...invalid].filter((key) => key.startsWith('param:')).forEach((key) => invalid.delete(key));
     clear(params);
-    params.hidden = ![ITEM_TYPES.HOURLY, ITEM_TYPES.PROGRESSION, ITEM_TYPES.PERCENT].includes(draft.tipo);
+    params.hidden = ![ITEM_TYPES.HOURLY, ITEM_TYPES.PROGRESSION, ITEM_TYPES.PERCENT, ITEM_TYPES.PLANTAO].includes(draft.tipo);
     if (draft.tipo === ITEM_TYPES.HOURLY) {
       renderHourlyParams(focusDriver);
+      return;
+    }
+    if (draft.tipo === ITEM_TYPES.PLANTAO) {
+      renderPlantaoParams(focusDriver);
       return;
     }
     if (draft.tipo === ITEM_TYPES.PERCENT) {
@@ -1126,12 +1470,117 @@ const openItemDrawer = ({
   };
 
   /**
+   * Ferramentas da escala de plantões: copiar a escala de um mês para os seguintes, SOS a partir de um
+   * mês e horas com adicional em um único mês.
+   * @returns {void}
+   */
+  const renderPlantaoTools = () => {
+    const sourceMonth = monthSelect(0, 'Copiar a escala do mês');
+    const targetMonth = monthSelect(1, 'Copiar a partir do mês');
+    const sosInput = /** @type {HTMLInputElement} */ (h('input', {
+      class: 'input narrow', inputmode: 'decimal', 'aria-label': 'Horas de SOS por mês', placeholder: '20',
+    }));
+    const sosFrom = monthSelect(0, 'SOS a partir do mês');
+    const extraInput = /** @type {HTMLInputElement} */ (h('input', {
+      class: 'input narrow', inputmode: 'decimal', 'aria-label': 'Horas com adicional', placeholder: '24',
+    }));
+    const extraMonth = monthSelect(christmasMonthIndex(plantao().inicioVigencia), 'Mês do adicional');
+    const readHours = (input) => {
+      const value = parseDecimal(input.value.replace(/h/i, '').trim() || '0');
+      if (value === null || value > PLANTAO_LIMITS.MAX_MONTH_HOURS) {
+        showToast(`Informe as horas (0 a ${PLANTAO_LIMITS.MAX_MONTH_HOURS}).`, 'error');
+        return null;
+      }
+      return roundMoney(value);
+    };
+    const slots = () => plantao().plantoes.length * DAYS;
+    tools.append(
+      h('div', { class: 'tools-title' }, icon('sparkle'), 'Preenchimento rápido'),
+      h(
+        'div',
+        { class: 'tools-row' },
+        h('span', { text: 'Copiar a escala de' }),
+        sourceMonth,
+        h('span', { text: 'para' }),
+        targetMonth,
+        h('span', { text: 'até Dezembro' }),
+        h('button', {
+          type: 'button',
+          class: 'btn btn-secondary btn-sm',
+          text: 'Copiar escala',
+          title: 'Copia os plantonistas de cada plantão/dia (SOS e adicional de cada mês não mudam)',
+          onClick: () => {
+            const from = Number(sourceMonth.value);
+            const start = Number(targetMonth.value);
+            const schedule = scheduleSlice(plantao(), draft.meses[from].qtd);
+            applyToMonths((month, index) => (index < start || index === from
+              ? month
+              : { ...month, qtd: [...schedule, ...month.qtd.slice(slots())] }));
+            showToast(`Escala de ${MONTHS_LONG[from]} copiada de ${MONTHS_LONG[start]} a Dezembro.`, 'success');
+          },
+        }),
+      ),
+      h(
+        'div',
+        { class: 'tools-row' },
+        h('span', { text: 'SOS:' }),
+        sosInput,
+        h('span', { text: 'h por mês a partir de' }),
+        sosFrom,
+        h('button', {
+          type: 'button',
+          class: 'btn btn-secondary btn-sm',
+          text: 'Aplicar SOS',
+          onClick: () => {
+            const hours = readHours(sosInput);
+            if (hours === null) return;
+            const start = Number(sosFrom.value);
+            applyToMonths((month, index) => {
+              if (index < start) return month;
+              const qtd = [...month.qtd];
+              qtd[slots()] = hours;
+              return { ...month, qtd };
+            });
+            showToast(`SOS de ${formatQuantity(hours)} h/mês a partir de ${MONTHS_LONG[start]}.`, 'success');
+          },
+        }),
+      ),
+      h(
+        'div',
+        { class: 'tools-row' },
+        h('span', { text: 'Adicional Natal/Ano Novo:' }),
+        extraInput,
+        h('span', { text: 'h só em' }),
+        extraMonth,
+        h('button', {
+          type: 'button',
+          class: 'btn btn-secondary btn-sm',
+          text: 'Aplicar adicional',
+          title: 'Coloca as horas com adicional só no mês escolhido e zera os demais (com vigência de 21 a 20, o Natal e o Ano Novo caem em Janeiro: 21/12 a 20/01)',
+          onClick: () => {
+            const hours = readHours(extraInput);
+            if (hours === null) return;
+            const target = Number(extraMonth.value);
+            applyToMonths((month, index) => {
+              const qtd = [...month.qtd];
+              qtd[slots() + 1] = index === target ? hours : 0;
+              return { ...month, qtd };
+            });
+            showToast(`${formatQuantity(hours)} h com adicional em ${MONTHS_LONG[target]}.`, 'success');
+          },
+        }),
+      ),
+    );
+  };
+
+  /**
    * Ferramentas de preenchimento rápido conforme o tipo.
    * @returns {void}
    */
   function renderTools() {
     clear(tools);
-    if (draft.tipo === ITEM_TYPES.PROGRESSION) renderProgressionTools();
+    if (draft.tipo === ITEM_TYPES.PLANTAO) renderPlantaoTools();
+    else if (draft.tipo === ITEM_TYPES.PROGRESSION) renderProgressionTools();
     else if (draft.tipo === ITEM_TYPES.HOURLY) renderHourlyTools();
     else if (draft.tipo === ITEM_TYPES.PERCENT) renderPercentTools();
     else renderUnitTools();
@@ -1153,7 +1602,13 @@ const openItemDrawer = ({
           const toProgression = typeId === ITEM_TYPES.PROGRESSION;
           const toHourly = typeId === ITEM_TYPES.HOURLY;
           const toPercent = typeId === ITEM_TYPES.PERCENT;
+          const toPlantao = typeId === ITEM_TYPES.PLANTAO;
           Object.assign(draft, convertItem(draft, /** @type {ItemType} */ (typeId)));
+          if (toPlantao) {
+            plantao().ano = snapshot.config.ano;
+            applyReferenceSchedule(draft);
+            plantaoMonthIndex = 0;
+          }
           renderTypeGroup();
           renderParams();
           renderTools();
@@ -1162,10 +1617,12 @@ const openItemDrawer = ({
           if (toProgression) showToast('Valor base preenchido com o custo de Janeiro. Ajuste a base e adicione as progressões.');
           if (toHourly) showToast('Informe os valores atual e novo da hora e adicione os profissionais com as horas semanais.');
           if (toPercent) showToast('Valor base preenchido com o custo de Janeiro. Ajuste a base e use o preenchimento rápido para a progressão do %.');
+          if (toPlantao) showToast('Escala de referência carregada (353 h/sem, SOS 20 h/mês, adicional de Natal/Ano Novo). Ajuste os plantões e a relação de cada mês.');
         },
       }));
     });
     typeHint.textContent = TYPE_META[draft.tipo].hint;
+    drawer.classList.toggle('drawer-wide', draft.tipo === ITEM_TYPES.PLANTAO); // eslint-disable-line no-use-before-define
   }
 
   // ─── Estrutura do drawer ────────────────────────────────
@@ -1233,6 +1690,18 @@ const openItemDrawer = ({
         return false;
       }
     }
+    if (draft.tipo === ITEM_TYPES.PLANTAO) {
+      const unnamed = plantao().plantoes.findIndex((shift) => !shift.nome.trim());
+      if (unnamed >= 0) {
+        const field = /** @type {?HTMLInputElement} */ (params.querySelectorAll('.shift-name')[unnamed]);
+        if (field) {
+          field.classList.add('is-invalid');
+          field.focus();
+        }
+        showToast('Dê um nome a cada plantão.', 'error');
+        return false;
+      }
+    }
     return true;
   };
 
@@ -1245,6 +1714,9 @@ const openItemDrawer = ({
     }
     if (draft.tipo === ITEM_TYPES.HOURLY) {
       hourly().profissionais.forEach((person) => { person.nome = person.nome.trim(); });
+    }
+    if (draft.tipo === ITEM_TYPES.PLANTAO) {
+      plantao().plantoes.forEach((shift) => { shift.nome = shift.nome.trim(); });
     }
     if (!validateDraft()) return;
     saveButton.disabled = true;

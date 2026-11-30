@@ -511,3 +511,14 @@
   .col-item { min-width: 0; }
   .section { animation: none; }
 }
+
+/* Escala de plantões dentro da linha de detalhe: neutraliza os estilos das células da tabela principal */
+.budget-table .pl-detail th, .budget-table .pl-detail td { position: static; z-index: auto; background: transparent !important; box-shadow: none; letter-spacing: normal; text-transform: none; vertical-align: middle; white-space: nowrap; min-width: 0; max-width: none; }
+.budget-table .pl-matrix th, .budget-table .pl-matrix td, .budget-table .pl-year th, .budget-table .pl-year td { padding: 0.28rem 0.45rem; text-align: left; font-size: 0.78rem; }
+.budget-table .pl-calc th, .budget-table .pl-calc td { padding: 0.18rem 0.3rem; text-align: left; font-size: 0.76rem; }
+.budget-table .pl-detail .num { text-align: right; }
+.budget-table .pl-matrix .pl-slot { text-align: center; }
+.budget-table .pl-matrix thead th, .budget-table .pl-year thead th, .budget-table .pl-matrix tfoot th, .budget-table .pl-matrix tfoot td, .budget-table .pl-year tfoot th, .budget-table .pl-year tfoot td { background: var(--color-surface-3) !important; font-size: 0.72rem; }
+.budget-table .pl-year tr.is-selected th, .budget-table .pl-year tr.is-selected td { background: var(--color-primary-glow) !important; }
+.row-detail .pl-summary { background: var(--color-surface); }
+.is-export .detail-wrap .pl-detail { grid-column: 1 / -1; }

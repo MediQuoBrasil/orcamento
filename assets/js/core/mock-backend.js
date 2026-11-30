@@ -10,8 +10,9 @@ import {
   ITEM_TYPES, CALC_LIMITS, isItemType, isUnitPriced, normalizeCalc, normalizeMonth,
 } from './calc.js';
 import { normalizeItem } from './model.js';
+import { PLANTAO_LIMITS, buildPlantaoQtd } from './plantao.js';
 
-const STORAGE_KEY = 'orcamento-demo-db-v3';
+const STORAGE_KEY = 'orcamento-demo-db-v4'; // v4: seed com a Clínica Geral em escala de plantões.
 const DEMO_ADMIN_KEY = 'demo-admin-2027';
 const LATENCY_MS = 220;
 const DECIDED = Object.freeze(['aprovado', 'recusado']);
@@ -62,6 +63,23 @@ const seedItemData = (seedItem) => {
       { qtd: seedItem.profissionais.map((person) => person.horas[index]) },
       tipo,
       calculo,
+    ));
+    return { calculo, meses };
+  }
+  if (tipo === ITEM_TYPES.PLANTAO) {
+    const calculo = normalizeCalc(tipo, {
+      ano: seedItem.ano,
+      inicioVigencia: seedItem.inicioVigencia,
+      valorHora: seedItem.valorHora,
+      adicionalPct: seedItem.adicionalPct,
+      feriados: seedItem.feriados,
+      plantoes: seedItem.plantoes,
+    });
+    const meses = Array.from({ length: 12 }, (_, index) => normalizeMonth(
+      { qtd: buildPlantaoQtd(seedItem.plantoes.map((shift) => shift.dias), seedItem.sos[index], seedItem.adicional[index]) },
+      tipo,
+      calculo,
+      index,
     ));
     return { calculo, meses };
   }
@@ -185,6 +203,11 @@ const validateCalc = (tipo, calculo) => {
     if (normalized.profissionais.some((person) => !person.nome.trim())) throw mockError('VALIDATION', 'Dê um nome a cada profissional.');
     if (normalized.valorNovo < normalized.valorAtual) throw mockError('VALIDATION', 'O valor novo da hora deve ser maior ou igual ao valor atual.');
   }
+  if (tipo === ITEM_TYPES.PLANTAO) {
+    const raw = (calculo && calculo.plantoes) || [];
+    if (raw.length > PLANTAO_LIMITS.MAX_SHIFTS) throw mockError('VALIDATION', `Máximo de ${PLANTAO_LIMITS.MAX_SHIFTS} plantões.`);
+    if (normalized.plantoes.some((shift) => !shift.nome.trim())) throw mockError('VALIDATION', 'Dê um nome a cada plantão.');
+  }
   return normalized;
 };
 
@@ -197,7 +220,7 @@ const validateCalc = (tipo, calculo) => {
  */
 const normalizeMonths = (months, tipo, calculo) => {
   if (!Array.isArray(months) || months.length !== 12) throw mockError('VALIDATION', 'Informe exatamente 12 meses.');
-  return months.map((month) => normalizeMonth(month, /** @type {*} */ (tipo), calculo));
+  return months.map((month, index) => normalizeMonth(month, /** @type {*} */ (tipo), calculo, index));
 };
 
 /**
@@ -326,7 +349,7 @@ const HANDLERS = {
     const current = db.itens[index];
     const next = current.meses.map((m) => ({ ...m }));
     meses.forEach((patch) => {
-      next[patch.index] = normalizeMonth(patch, current.tipo, current.calculo);
+      next[patch.index] = normalizeMonth(patch, current.tipo, current.calculo, patch.index);
     });
     let updated = { ...current, meses: next, atualizadoEm: now() };
     if (current.status !== 'pendente' && monthsChanged(current.meses, next)) updated = reopen(updated);

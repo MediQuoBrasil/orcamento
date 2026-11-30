@@ -1,7 +1,7 @@
 /**
  * @fileoverview Página principal: orquestra estado, sincronização (stale-while-revalidate),
  * atualizações otimistas, renderização, identificação de quem acessa, decisões confirmadas,
- * simulação de valor da hora e exportações (Excel e PDF).
+ * simulação de valor da hora, edição da escala de plantões e exportações (Excel e PDF).
  */
 
 import APP_SETTINGS from '../config.js';
@@ -14,7 +14,7 @@ import { resetDemoDb } from '../core/mock-backend.js';
 import {
   summarize, sortedCategories, itemsOfCategory, snapshotSignature, sumItems, normalizeSnapshot, STATUS,
 } from '../core/model.js';
-import { normalizeMonth } from '../core/calc.js';
+import { ITEM_TYPES, normalizeMonth } from '../core/calc.js';
 import {
   MONTHS_SHORT, MONTHS_LONG, formatDateTime,
 } from '../core/format.js';
@@ -23,6 +23,7 @@ import { renderKpis, renderInsights } from './kpis.js';
 import { renderTable } from './table.js';
 import { openCellEditor, closeCellEditor } from './cell-editor.js';
 import { openHourlySimulator, closeHourlySimulator } from './simulator.js';
+import openPlantaoEditor from './plantao-editor.js';
 import confirmDecision from './decision.js';
 import { getReviewer, setReviewer, askReviewer } from './identity.js';
 import exportXlsx from './export-xlsx.js';
@@ -512,11 +513,14 @@ const tableHandlers = {
     renderTableOnly();
   },
   onEditCell: (cell, item, monthIndex) => {
-    openCellEditor(cell, item, monthIndex, {
+    const open = item.tipo === ITEM_TYPES.PLANTAO
+      ? (handlers) => openPlantaoEditor(item, monthIndex, handlers)
+      : (handlers) => openCellEditor(cell, item, monthIndex, handlers);
+    open({
       onSave: (patches) => {
         optimisticItems([item.id], (current) => {
           const meses = current.meses.map((month) => ({ ...month }));
-          patches.forEach((patch) => { meses[patch.index] = normalizeMonth(patch, current.tipo, current.calculo); });
+          patches.forEach((patch) => { meses[patch.index] = normalizeMonth(patch, current.tipo, current.calculo, patch.index); });
           const reopened = current.status !== STATUS.PENDING;
           return reopened
             ? {

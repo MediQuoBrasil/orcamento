@@ -7,6 +7,9 @@
 import {
   roundMoney, formatDecimal, formatMoney, formatQuantity,
 } from './format.js';
+import {
+  DAYS, PLANTAO_LIMITS, PLANTAO_DEFAULTS, isIsoDate, plantaoQtdLength, plantaoMonthDetail, dayHours,
+} from './plantao.js';
 
 /** @typedef {import('./types.js').ItemType} ItemType */
 /** @typedef {import('./types.js').MonthEntry} MonthEntry */
@@ -17,6 +20,7 @@ import {
 /** @typedef {import('./types.js').ProgressionDriver} ProgressionDriver */
 /** @typedef {import('./types.js').PercentCalc} PercentCalc */
 /** @typedef {import('./types.js').HourlyProfessional} HourlyProfessional */
+/** @typedef {import('./types.js').PlantaoCalc} PlantaoCalc */
 
 const MONTHS = 12;
 
@@ -26,6 +30,7 @@ const ITEM_TYPES = Object.freeze({
   HOURLY: 'hora',
   PROGRESSION: 'progressao',
   PERCENT: 'percentual',
+  PLANTAO: 'plantao',
 });
 
 const CALC_LIMITS = Object.freeze({
@@ -87,11 +92,19 @@ const TYPE_META = Object.freeze({
     formula: 'Valor base × (1 + % de aumento do mês)',
     hint: 'Base + % progressivo: valor base mensal com um percentual de aumento sobre a base em cada mês, que pode crescer mês a mês (progressão aritmética). Ex.: base R$ 10.000 com +5% por mês a partir de Janeiro → Jan R$ 10.500 (+5%), Fev R$ 11.000 (+10%) … Dez R$ 16.000 (+60%).',
   },
+  plantao: {
+    id: 'plantao',
+    label: 'Escala de plantões',
+    chip: 'PLANTÃO',
+    formula: 'Horas da escala na vigência × valor da hora + SOS + adicional de Natal/Ano Novo',
+    hint: 'Escala de plantões (clínica geral): cadastre os plantões (nome e horário) e, em cada mês, quantos plantonistas cobrem cada plantão de segunda a domingo. As horas do mês saem do calendário da vigência (ex.: 21/12 a 20/01), com feriados na escala de domingo, mais as horas de SOS e o adicional de Natal/Ano Novo. Ex.: 353 h/sem → 1.531 h × R$ 100 + SOS 20 h × R$ 100 + 24 h × R$ 50 = R$ 156.300.',
+  },
 });
 
 /** Ordem de exibição no seletor. */
 const TYPE_ORDER = Object.freeze([
   ITEM_TYPES.FIXED, ITEM_TYPES.HEADCOUNT, ITEM_TYPES.HOURLY, ITEM_TYPES.PROGRESSION, ITEM_TYPES.PERCENT,
+  ITEM_TYPES.PLANTAO,
 ]);
 
 /**
@@ -110,13 +123,15 @@ const isUnitPriced = (type) => type === ITEM_TYPES.HEADCOUNT;
 
 /**
  * Tipos com quantidades por mês em `qtd` (uma por progressão ou por profissional; no % progressivo,
- * um único valor: o percentual de aumento sobre a base).
+ * um único valor: o percentual de aumento sobre a base; na escala de plantões, os plantonistas de cada
+ * plantão por dia da semana + SOS + adicional — ver plantao.js).
  * @param {ItemType} type Tipo.
- * @returns {boolean} true para progressão, hora e % progressivo.
+ * @returns {boolean} true para progressão, hora, % progressivo e escala de plantões.
  */
 const usesQuantities = (type) => type === ITEM_TYPES.PROGRESSION
   || type === ITEM_TYPES.HOURLY
-  || type === ITEM_TYPES.PERCENT;
+  || type === ITEM_TYPES.PERCENT
+  || type === ITEM_TYPES.PLANTAO;
 
 /**
  * Converte qualquer entrada em número finito não negativo arredondado a 2 casas.
@@ -205,6 +220,8 @@ const hourlyMonthCost = (calc, qtd) => unitCost(hourlyMonthHours(calc, qtd), hou
 
 /**
  * Custo de um mês conforme o tipo do item.
+ * Na escala de plantões o custo depende do calendário do mês: vem de `valor`, sempre recalculado por
+ * normalizeMonth (que recebe o índice do mês).
  * @param {MonthEntry} month Mês.
  * @param {Pick<BudgetItem, 'tipo'|'calculo'>} item Item (tipo e parâmetros).
  * @returns {number} Custo.
@@ -221,6 +238,66 @@ const monthCost = (month, item) => {
     return percentCost(/** @type {PercentCalc} */ (item.calculo), month.qtd);
   }
   return roundMoney(month.valor || 0);
+};
+
+/**
+ * Inteiro dentro do intervalo, ou o padrão quando inválido.
+ * @param {*} value Valor.
+ * @param {number} min Mínimo.
+ * @param {number} max Máximo.
+ * @param {number} fallback Padrão.
+ * @returns {number} Inteiro.
+ */
+const intInRange = (value, min, max, fallback) => {
+  const number = Number(value);
+  return Number.isInteger(number) && number >= min && number <= max ? number : fallback;
+};
+
+/**
+ * Parâmetros da escala de plantões normalizados (padrões: valor da hora R$ 100, adicional 50%,
+ * vigência a partir do dia 21, ano corrente + 1).
+ * @param {Object} source Parâmetros recebidos.
+ * @returns {PlantaoCalc} Parâmetros.
+ */
+const normalizePlantaoCalc = (source) => {
+  const shifts = Array.isArray(source.plantoes) ? source.plantoes : [];
+  const holidays = Array.isArray(source.feriados) ? source.feriados : [];
+  const seen = new Set();
+  return {
+    ano: intInRange(source.ano, PLANTAO_LIMITS.MIN_YEAR, PLANTAO_LIMITS.MAX_YEAR, new Date().getFullYear() + 1),
+    inicioVigencia: intInRange(source.inicioVigencia, PLANTAO_LIMITS.MIN_START_DAY, PLANTAO_LIMITS.MAX_START_DAY, PLANTAO_DEFAULTS.INICIO_VIGENCIA),
+    valorHora: source.valorHora === undefined ? PLANTAO_DEFAULTS.VALOR_HORA : toAmount(source.valorHora),
+    adicionalPct: source.adicionalPct === undefined
+      ? PLANTAO_DEFAULTS.ADICIONAL_PCT
+      : Math.min(toAmount(source.adicionalPct), PLANTAO_LIMITS.MAX_ADDITIONAL_PCT),
+    feriados: holidays
+      .filter((holiday) => holiday && isIsoDate(holiday.data) && !seen.has(holiday.data) && seen.add(holiday.data))
+      .slice(0, PLANTAO_LIMITS.MAX_HOLIDAYS)
+      .map((holiday) => ({ data: holiday.data, nome: String(holiday.nome || '').slice(0, PLANTAO_LIMITS.NAME) }))
+      .sort((a, b) => a.data.localeCompare(b.data)),
+    plantoes: shifts.slice(0, PLANTAO_LIMITS.MAX_SHIFTS).map((shift) => ({
+      nome: String((shift && shift.nome) || '').slice(0, PLANTAO_LIMITS.NAME),
+      inicio: intInRange(shift && shift.inicio, 0, 23, 7),
+      fim: intInRange(shift && shift.fim, 0, 24, 19),
+    })),
+  };
+};
+
+/**
+ * Quantidades de um mês da escala normalizadas: plantonistas inteiros (0–20) e horas de SOS/adicional (0–744).
+ * @param {PlantaoCalc} calc Parâmetros.
+ * @param {*} raw qtd recebido.
+ * @returns {number[]} qtd com o tamanho certo.
+ */
+const normalizePlantaoQtd = (calc, raw) => {
+  const source = Array.isArray(raw) ? raw : [];
+  const slots = calc.plantoes.length * DAYS;
+  return Array.from({ length: plantaoQtdLength(calc.plantoes.length) }, (_, index) => {
+    const value = toAmount(source[index]);
+    return index < slots
+      ? Math.min(Math.round(value), PLANTAO_LIMITS.MAX_PER_SLOT)
+      : Math.min(value, PLANTAO_LIMITS.MAX_MONTH_HOURS);
+  });
 };
 
 /**
@@ -256,6 +333,7 @@ const normalizeCalc = (type, calc) => {
     };
   }
   if (type === ITEM_TYPES.PERCENT) return { base: toAmount(source.base) };
+  if (type === ITEM_TYPES.PLANTAO) return normalizePlantaoCalc(source);
   return null;
 };
 
@@ -264,10 +342,19 @@ const normalizeCalc = (type, calc) => {
  * @param {*} month Mês recebido.
  * @param {ItemType} type Tipo.
  * @param {ItemCalc} calc Parâmetros já normalizados.
+ * @param {number} [monthIndex] Mês 0–11 (obrigatório na escala de plantões, que depende do calendário).
  * @returns {MonthEntry} Mês.
  */
-const normalizeMonth = (month, type, calc) => {
+const normalizeMonth = (month, type, calc, monthIndex = 0) => {
   const source = month && typeof month === 'object' ? month : {};
+  if (type === ITEM_TYPES.PLANTAO) {
+    const plantao = /** @type {PlantaoCalc} */ (calc);
+    const qtd = normalizePlantaoQtd(plantao, source.qtd);
+    const detail = plantaoMonthDetail(plantao, qtd, monthIndex);
+    return {
+      valor: detail.total, hc: detail.horasPlantao + detail.horasSos, unitario: plantao.valorHora, qtd,
+    };
+  }
   if (isUnitPriced(type)) {
     const hc = toAmount(source.hc);
     const unitario = toAmount(source.unitario);
@@ -306,7 +393,7 @@ const normalizeMonth = (month, type, calc) => {
  * @param {ItemCalc} calc Parâmetros.
  * @returns {MonthEntry[]} Meses.
  */
-const emptyMonths = (type, calc) => Array.from({ length: MONTHS }, () => normalizeMonth({}, type, calc));
+const emptyMonths = (type, calc) => Array.from({ length: MONTHS }, (_, index) => normalizeMonth({}, type, calc, index));
 
 /**
  * Recalcula os meses (após mudar base/valores das progressões, a base do % progressivo ou
@@ -315,8 +402,8 @@ const emptyMonths = (type, calc) => Array.from({ length: MONTHS }, () => normali
  * @returns {void}
  */
 const recomputeMonths = (item) => {
-  if (item.tipo === ITEM_TYPES.HOURLY) {
-    item.meses = item.meses.map((month) => normalizeMonth(month, item.tipo, item.calculo));
+  if (item.tipo === ITEM_TYPES.HOURLY || item.tipo === ITEM_TYPES.PLANTAO) {
+    item.meses = item.meses.map((month, index) => normalizeMonth(month, item.tipo, item.calculo, index));
     return;
   }
   item.meses.forEach((month) => { month.valor = monthCost(month, item); });
@@ -326,7 +413,7 @@ const recomputeMonths = (item) => {
  * Converte o item para outro tipo de cálculo.
  * Preserva o custo de cada mês quando possível (fixo ⇄ headcount; hora → fixo/headcount);
  * para progressão e % progressivo, a base parte do custo de Janeiro (sem progressões / 0%);
- * hora começa vazio.
+ * hora e escala de plantões começam vazios.
  * @param {Pick<BudgetItem, 'tipo'|'calculo'|'meses'>} item Item atual.
  * @param {ItemType} to Novo tipo.
  * @returns {{tipo: ItemType, calculo: ItemCalc, meses: MonthEntry[]}} Dados convertidos.
@@ -342,8 +429,8 @@ const convertItem = (item, to) => {
   } else if (to === ITEM_TYPES.PROGRESSION || to === ITEM_TYPES.PERCENT) {
     if (item.tipo !== to) /** @type {ProgressionCalc|PercentCalc} */ (calculo).base = costs[0];
     meses = item.meses.map((month) => normalizeMonth(item.tipo === to ? month : {}, to, calculo));
-  } else if (to === ITEM_TYPES.HOURLY) {
-    meses = item.meses.map((month) => normalizeMonth(item.tipo === to ? month : {}, to, calculo));
+  } else if (to === ITEM_TYPES.HOURLY || to === ITEM_TYPES.PLANTAO) {
+    meses = item.meses.map((month, index) => normalizeMonth(item.tipo === to ? month : {}, to, calculo, index));
   } else {
     meses = costs.map((valor) => normalizeMonth({ valor }, to, calculo));
   }
@@ -351,6 +438,59 @@ const convertItem = (item, to) => {
 };
 
 // ─── Textos explicativos ───────────────────────────────────────
+
+/**
+ * "21/12/2026".
+ * @param {string} iso YYYY-MM-DD.
+ * @returns {string} Data pt-BR.
+ */
+const brDate = (iso) => iso.split('-').reverse().join('/');
+
+/**
+ * Explicação do custo de um mês da escala de plantões.
+ * @param {PlantaoCalc} calc Parâmetros.
+ * @param {number[]} qtd Quantidades do mês.
+ * @param {number} index Mês 0–11.
+ * @returns {string} Texto.
+ */
+const plantaoFormula = (calc, qtd, index) => {
+  const detail = plantaoMonthDetail(calc, qtd, index);
+  const { calendario } = detail;
+  const holidays = calendario.feriados.length;
+  const parts = [
+    `Vigência ${brDate(calendario.inicio)} a ${brDate(calendario.fim)} (${calendario.dias} dias${holidays ? `, ${holidays} feriado${holidays > 1 ? 's' : ''} na escala de domingo` : ''})`,
+    `${formatQuantity(detail.horasPlantao)} h de plantão (${formatQuantity(detail.horasSemana)} h/sem) × ${formatMoney(calc.valorHora)} = ${formatMoney(detail.custoPlantao)}`,
+  ];
+  if (detail.horasSos > 0) parts.push(`SOS ${formatQuantity(detail.horasSos)} h × ${formatMoney(calc.valorHora)} = ${formatMoney(detail.custoSos)}`);
+  if (detail.horasAdicional > 0) {
+    parts.push(`Adicional Natal/Ano Novo ${formatQuantity(detail.horasAdicional)} h × ${formatMoney(roundMoney(calc.valorHora * calc.adicionalPct / 100))} (+${formatQuantity(calc.adicionalPct)}%) = ${formatMoney(detail.custoAdicional)}`);
+  }
+  return `${parts.join(' · ')} → ${formatMoney(detail.total)}`;
+};
+
+/**
+ * Totais anuais de um item da escala de plantões.
+ * @param {BudgetItem} item Item do tipo plantao.
+ * @returns {{horasPlantao: number, horasSos: number, horasAdicional: number, custoPlantao: number,
+ *   custoSos: number, custoAdicional: number, total: number, semanaMin: number, semanaMax: number}} Totais.
+ */
+const plantaoTotals = (item) => {
+  const calc = /** @type {PlantaoCalc} */ (item.calculo);
+  const details = item.meses.map((month, index) => plantaoMonthDetail(calc, month.qtd, index));
+  const sum = (key) => roundMoney(details.reduce((acc, detail) => acc + detail[key], 0));
+  const weekly = details.map((detail) => detail.horasSemana);
+  return {
+    horasPlantao: sum('horasPlantao'),
+    horasSos: sum('horasSos'),
+    horasAdicional: sum('horasAdicional'),
+    custoPlantao: sum('custoPlantao'),
+    custoSos: sum('custoSos'),
+    custoAdicional: sum('custoAdicional'),
+    total: sum('total'),
+    semanaMin: Math.min(...weekly),
+    semanaMax: Math.max(...weekly),
+  };
+};
 
 /**
  * "3 a 36" ou "80" (quando constante).
@@ -377,6 +517,10 @@ const monthBreakdown = (item, index) => {
   }
   if (item.tipo === ITEM_TYPES.HOURLY) return `${formatQuantity(month.hc)} h × ${formatDecimal(month.unitario)}`;
   if (item.tipo === ITEM_TYPES.PERCENT) return `base + ${formatQuantity(monthPercent(month.qtd))}%`;
+  if (item.tipo === ITEM_TYPES.PLANTAO) {
+    const weekly = dayHours(/** @type {PlantaoCalc} */ (item.calculo), month.qtd).reduce((sum, hours) => sum + hours, 0);
+    return `${formatQuantity(month.hc)} h · ${formatQuantity(weekly)} h/sem`;
+  }
   if (item.tipo !== ITEM_TYPES.PROGRESSION) return null;
   const { progressoes } = /** @type {ProgressionCalc} */ (item.calculo);
   if (progressoes.length === 0) return 'base';
@@ -405,6 +549,7 @@ const monthFormula = (item, index) => {
     const calc = /** @type {PercentCalc} */ (item.calculo);
     return `Base ${formatMoney(calc.base)} + ${formatQuantity(monthPercent(month.qtd))}% = ${total}`;
   }
+  if (item.tipo === ITEM_TYPES.PLANTAO) return plantaoFormula(/** @type {PlantaoCalc} */ (item.calculo), month.qtd, index);
   if (item.tipo !== ITEM_TYPES.PROGRESSION) return null;
   const calc = /** @type {ProgressionCalc} */ (item.calculo);
   const parts = calc.progressoes.map((driver, driverIndex) => `${driver.nome || 'Progressão'}: ${formatQuantity(month.qtd[driverIndex])} × ${formatMoney(driver.unitario)}`);
@@ -486,6 +631,21 @@ const calcSummary = (item) => {
       `Ano: base ${formatMoney(baseYear)} + aumentos ${formatMoney(roundMoney(total - baseYear))} = ${formatMoney(total)}`,
     ];
   }
+  if (item.tipo === ITEM_TYPES.PLANTAO) {
+    const calc = /** @type {PlantaoCalc} */ (item.calculo);
+    const totals = plantaoTotals(item);
+    const weekly = totals.semanaMin === totals.semanaMax
+      ? `${formatQuantity(totals.semanaMax)} h/semana`
+      : `${formatQuantity(totals.semanaMin)} a ${formatQuantity(totals.semanaMax)} h/semana`;
+    const start = calc.inicioVigencia === 1 ? 'mês civil' : `vigência do dia ${calc.inicioVigencia} ao dia ${calc.inicioVigencia - 1}`;
+    return [
+      meta.formula,
+      `Valor da hora ${formatMoney(calc.valorHora)} (plantão e SOS) · adicional Natal/Ano Novo +${formatQuantity(calc.adicionalPct)}%`,
+      `${calc.plantoes.length} plantões na escala · ${weekly} · ${start} · ${calc.feriados.length} feriados cadastrados (rodam com a escala de domingo)`,
+      `Horas no ano: ${formatQuantity(totals.horasPlantao)} h de plantão + ${formatQuantity(totals.horasSos)} h de SOS · ${formatQuantity(totals.horasAdicional)} h com adicional`,
+      `Ano: plantões ${formatMoney(totals.custoPlantao)} + SOS ${formatMoney(totals.custoSos)} + adicional ${formatMoney(totals.custoAdicional)} = ${formatMoney(totals.total)}`,
+    ];
+  }
   return [];
 };
 
@@ -517,4 +677,6 @@ export {
   hourlyTotals,
   simulateHourly,
   calcSummary,
+  plantaoTotals,
+  brDate,
 };

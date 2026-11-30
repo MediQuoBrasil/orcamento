@@ -141,7 +141,7 @@ const normalizeItem = (raw) => {
     decididoEm: asText(raw.decididoEm),
     criadoEm: asText(raw.criadoEm),
     atualizadoEm: asText(raw.atualizadoEm),
-    meses: Array.from({ length: MONTH_COUNT }, (_, index) => normalizeMonth(months[index], tipo, calculo)),
+    meses: Array.from({ length: MONTH_COUNT }, (_, index) => normalizeMonth(months[index], tipo, calculo, index)),
   };
 };
 

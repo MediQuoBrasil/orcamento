@@ -221,7 +221,10 @@
 .hourly-rates { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .calc-params .hourly-rates .params-field .input { max-width: none; }
 .prog-grid .input-hours { width: 54px; }
-@media (max-width: 860px) { .hourly-rates { grid-template-columns: 1fr; } }
+.hourly-rates.pl-rates { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.pl-holiday-add .input[type="date"] { width: 150px; }
+.pl-holiday-add .input { width: 200px; }
+@media (max-width: 860px) { .hourly-rates, .hourly-rates.pl-rates { grid-template-columns: 1fr; } }
 
 /* Admin: aviso de itens sem justificativa (só aqui, não na página principal) */
 .summary-stat.is-warn strong { color: var(--status-warn-text); }
