@@ -1,7 +1,7 @@
 /**
- * @fileoverview Simulador local de valor da hora (itens "Valor/hora × horas").
- * Mostra quanto o item custaria no ano com outro valor de hora, mantendo as horas simuladas de cada mês.
- * Nada é gravado: o orçamento continua usando o valor definido no /admin/.
+ * @fileoverview Simulador local do valor novo da hora (itens "Reajuste do valor/hora").
+ * Mostra quanto o reajuste custaria no ano com outro valor novo de hora, mantendo as horas de cada
+ * mês e o valor atual. Nada é gravado: o orçamento continua usando o valor definido no /admin/.
  */
 
 import { h, icon } from '../core/dom.js';
@@ -46,11 +46,10 @@ const signedDiff = (diff, base) => {
 const openHourlySimulator = (anchor, item) => {
   if (activeClose) activeClose();
   const totals = hourlyTotals(item);
-  const { valorAtual } = /** @type {HourlyCalc} */ (item.calculo);
-  const budgetRate = totals.uniformRate !== null ? totals.uniformRate : totals.averageRate;
+  const { valorAtual, valorNovo } = /** @type {HourlyCalc} */ (item.calculo);
   const inputId = `sim-${Date.now()}`;
   const input = /** @type {HTMLInputElement} */ (h('input', {
-    class: 'input input-money', id: inputId, inputmode: 'decimal', autocomplete: 'off', value: toInputValue(budgetRate),
+    class: 'input input-money', id: inputId, inputmode: 'decimal', autocomplete: 'off', value: toInputValue(valorNovo),
   }));
   const result = h('strong', {});
   const details = h('div', { class: 'sim-details' });
@@ -66,16 +65,12 @@ const openHourlySimulator = (anchor, item) => {
     const simulated = simulateHourly(item, roundMoney(rate));
     result.textContent = formatMoney(simulated);
     details.append(
-      summaryRow('Orçado no ano', formatMoney(totals.budget)),
+      summaryRow(`Orçado no ano (${formatMoney(valorAtual)} → ${formatMoney(valorNovo)})`, formatMoney(totals.budget)),
       summaryRow('Diferença para o orçado', signedDiff(simulated - totals.budget, totals.budget)),
+      summaryRow(`Gasto total das horas a ${formatMoney(valorAtual)}/h`, formatMoney(totals.atCurrent)),
+      summaryRow(`Gasto total das horas a ${formatMoney(Math.max(roundMoney(rate), valorAtual))}/h`, formatMoney(roundMoney(totals.atCurrent + simulated))),
     );
-    if (valorAtual !== null) {
-      const atCurrent = simulateHourly(item, valorAtual);
-      details.append(
-        summaryRow(`Com o valor atual (${formatMoney(valorAtual)}/h)`, formatMoney(atCurrent)),
-        summaryRow('Impacto do valor simulado vs. atual', signedDiff(simulated - atCurrent, atCurrent)),
-      );
-    }
+    if (rate < valorAtual) details.append(h('div', { class: 'field-hint', text: 'Abaixo do valor atual não há reajuste: custo zero.' }));
   };
 
   /**
@@ -95,7 +90,7 @@ const openHourlySimulator = (anchor, item) => {
   }, label, h('b', { text: formatMoney(rate) })));
 
   let unregister = () => {};
-  const popover = h('div', { class: 'popover sim-popover', role: 'dialog', 'aria-label': `Simular valor da hora de ${item.nome}` });
+  const popover = h('div', { class: 'popover sim-popover', role: 'dialog', 'aria-label': `Simular valor novo da hora de ${item.nome}` });
   const reposition = () => positionFloating(popover, anchor);
 
   const close = () => {
@@ -112,16 +107,15 @@ const openHourlySimulator = (anchor, item) => {
   }
 
   popover.append(
-    h('div', { class: 'cell-editor-title', text: `Simular valor da hora · ${item.nome}` }),
-    h('div', { class: 'cell-editor-sub', text: `Mantém as horas simuladas: ${formatQuantity(totals.hours)} h no ano (média ${formatQuantity(roundMoney(totals.hours / 12))} h/mês).` }),
-    h('label', { class: 'field', for: inputId }, h('span', { class: 'field-label', text: 'Valor da hora (R$)' }), input),
+    h('div', { class: 'cell-editor-title', text: `Simular valor novo da hora · ${item.nome}` }),
+    h('div', { class: 'cell-editor-sub', text: `Mantém as horas (${formatQuantity(totals.hours)} h no ano, média ${formatQuantity(roundMoney(totals.hours / 12))} h/mês) e o valor atual de ${formatMoney(valorAtual)}/h.` }),
+    h('label', { class: 'field', for: inputId }, h('span', { class: 'field-label', text: 'Valor novo da hora (R$)' }), input),
     h(
       'div',
       { class: 'sim-chips' },
-      valorAtual !== null && chip('Atual ', valorAtual),
-      chip(totals.uniformRate !== null ? 'Orçado ' : 'Orçado (média) ', budgetRate),
+      chip('Orçado ', valorNovo),
     ),
-    h('div', { class: 'result-line' }, h('span', { text: 'Custo no ano' }), result),
+    h('div', { class: 'result-line' }, h('span', { text: 'Custo do reajuste no ano' }), result),
     details,
     h('div', { class: 'sim-note' }, icon('info'), h('span', { text: 'Simulação local: não altera o orçamento. O valor oficial é definido no /admin/.' })),
     h('div', { class: 'editor-actions' }, h('button', {

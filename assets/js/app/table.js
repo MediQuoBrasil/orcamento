@@ -339,8 +339,8 @@ const renderItemRow = (item, category, grandTotal, state, handlers) => {
         item.tipo === ITEM_TYPES.HOURLY && h('button', {
           type: 'button',
           class: ['icon-btn', 'sim-btn'],
-          title: 'Simular outro valor da hora (não altera o orçamento)',
-          'aria-label': `Simular valor da hora de ${item.nome}`,
+          title: 'Simular outro valor novo da hora (não altera o orçamento)',
+          'aria-label': `Simular valor novo da hora de ${item.nome}`,
           'aria-haspopup': 'dialog',
           onClick: (event) => handlers.onSimulate(/** @type {HTMLElement} */ (event.currentTarget), item),
         }, icon('sliders')),

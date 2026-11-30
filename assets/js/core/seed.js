@@ -10,14 +10,23 @@
  */
 
 /**
+ * @typedef {Object} SeedProfessional
+ * @property {string} nome
+ * @property {number[]} horas Horas semanais de cada mês.
+ */
+
+/**
  * @typedef {Object} SeedItem
  * @property {string} nome
  * @property {string} detalhe
  * @property {'fixo'|'headcount'|'hora'|'progressao'} tipo
  * @property {number[]} [valores] Valores mensais (fixo).
- * @property {number[]} [hc] Headcount (headcount) ou horas (hora) de cada mês.
- * @property {number[]} [unitario] Valor unitário (headcount) ou valor da hora (hora) de cada mês.
- * @property {?number} [valorAtual] Valor da hora vigente hoje (hora).
+ * @property {number[]} [hc] Headcount de cada mês (headcount).
+ * @property {number[]} [unitario] Valor unitário de cada mês (headcount).
+ * @property {number} [valorAtual] Valor da hora vigente hoje (hora).
+ * @property {number} [valorNovo] Valor da hora após o reajuste (hora).
+ * @property {number} [semanasMes] Semanas por mês (hora).
+ * @property {SeedProfessional[]} [profissionais] Profissionais e horas semanais de cada mês (hora).
  * @property {number} [base] Valor base mensal (progressao).
  * @property {SeedDriver[]} [progressoes] Progressões (progressao).
  */
@@ -428,37 +437,98 @@ const SEED_DATA = Object.freeze([
         ]
       },
       {
-        "nome": "Gestores de escala",
-        "detalhe": "Valor/hora da gestão de escala (simulação de horas)",
+        "nome": "Aumento valor hora da gestão p/ R$ 35",
+        "detalhe": "Aumento de R$ 30 hora para R$ 35 hora apenas dos profissionais de saúde da gestão (Alicia, Gabriela, Ivan, Thamyres e Natália).",
         "tipo": "hora",
         "valorAtual": 30,
-        "hc": [
-          80,
-          80,
-          80,
-          80,
-          80,
-          80,
-          80,
-          80,
-          80,
-          80,
-          80,
-          80
-        ],
-        "unitario": [
-          35,
-          35,
-          35,
-          35,
-          35,
-          35,
-          35,
-          35,
-          35,
-          35,
-          35,
-          35
+        "valorNovo": 35,
+        "semanasMes": 4,
+        "profissionais": [
+          {
+            "nome": "Thamyres",
+            "horas": [
+              37,
+              37,
+              37,
+              37,
+              37,
+              37,
+              37,
+              37,
+              37,
+              37,
+              37,
+              37
+            ]
+          },
+          {
+            "nome": "Ivan",
+            "horas": [
+              13,
+              13,
+              13,
+              13,
+              13,
+              13,
+              13,
+              13,
+              13,
+              13,
+              13,
+              13
+            ]
+          },
+          {
+            "nome": "Natalia",
+            "horas": [
+              15,
+              15,
+              15,
+              15,
+              15,
+              15,
+              15,
+              15,
+              15,
+              15,
+              15,
+              15
+            ]
+          },
+          {
+            "nome": "Alicia",
+            "horas": [
+              23.5,
+              23.5,
+              23.5,
+              23.5,
+              23.5,
+              23.5,
+              23.5,
+              23.5,
+              23.5,
+              23.5,
+              23.5,
+              23.5
+            ]
+          },
+          {
+            "nome": "Gabriela",
+            "horas": [
+              15,
+              15,
+              15,
+              15,
+              15,
+              15,
+              15,
+              15,
+              15,
+              15,
+              15,
+              15
+            ]
+          }
         ]
       },
       {

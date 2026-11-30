@@ -11,7 +11,7 @@ import {
 } from './calc.js';
 import { normalizeItem } from './model.js';
 
-const STORAGE_KEY = 'orcamento-demo-db-v2';
+const STORAGE_KEY = 'orcamento-demo-db-v3';
 const DEMO_ADMIN_KEY = 'demo-admin-2027';
 const LATENCY_MS = 220;
 const DECIDED = Object.freeze(['aprovado', 'recusado']);
@@ -56,9 +56,17 @@ const seedItemData = (seedItem) => {
     ));
     return { calculo, meses };
   }
+  if (tipo === ITEM_TYPES.HOURLY) {
+    const calculo = normalizeCalc(tipo, seedItem);
+    const meses = Array.from({ length: 12 }, (_, index) => normalizeMonth(
+      { qtd: seedItem.profissionais.map((person) => person.horas[index]) },
+      tipo,
+      calculo,
+    ));
+    return { calculo, meses };
+  }
   if (isUnitPriced(tipo)) {
-    const calculo = normalizeCalc(tipo, { valorAtual: seedItem.valorAtual });
-    return { calculo, meses: seedItem.hc.map((hc, index) => normalizeMonth({ hc, unitario: seedItem.unitario[index] }, tipo, calculo)) };
+    return { calculo: null, meses: seedItem.hc.map((hc, index) => normalizeMonth({ hc, unitario: seedItem.unitario[index] }, tipo, null)) };
   }
   return { calculo: null, meses: seedItem.valores.map((valor) => normalizeMonth({ valor }, tipo, null)) };
 };
@@ -170,6 +178,12 @@ const validateCalc = (tipo, calculo) => {
     const raw = (calculo && calculo.progressoes) || [];
     if (raw.length > CALC_LIMITS.MAX_DRIVERS) throw mockError('VALIDATION', `Máximo de ${CALC_LIMITS.MAX_DRIVERS} progressões.`);
     if (normalized.progressoes.some((driver) => !driver.nome.trim())) throw mockError('VALIDATION', 'Dê um nome a cada progressão.');
+  }
+  if (tipo === ITEM_TYPES.HOURLY) {
+    const raw = (calculo && calculo.profissionais) || [];
+    if (raw.length > CALC_LIMITS.MAX_PROFESSIONALS) throw mockError('VALIDATION', `Máximo de ${CALC_LIMITS.MAX_PROFESSIONALS} profissionais.`);
+    if (normalized.profissionais.some((person) => !person.nome.trim())) throw mockError('VALIDATION', 'Dê um nome a cada profissional.');
+    if (normalized.valorNovo < normalized.valorAtual) throw mockError('VALIDATION', 'O valor novo da hora deve ser maior ou igual ao valor atual.');
   }
   return normalized;
 };

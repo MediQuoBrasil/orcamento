@@ -15,6 +15,7 @@ import {
 /** @typedef {import('./types.js').HourlyCalc} HourlyCalc */
 /** @typedef {import('./types.js').ProgressionCalc} ProgressionCalc */
 /** @typedef {import('./types.js').ProgressionDriver} ProgressionDriver */
+/** @typedef {import('./types.js').HourlyProfessional} HourlyProfessional */
 
 const MONTHS = 12;
 
@@ -25,7 +26,12 @@ const ITEM_TYPES = Object.freeze({
   PROGRESSION: 'progressao',
 });
 
-const CALC_LIMITS = Object.freeze({ MAX_DRIVERS: 6, DRIVER_NAME: 60 });
+const CALC_LIMITS = Object.freeze({
+  MAX_DRIVERS: 6, DRIVER_NAME: 60, MAX_PROFESSIONALS: 15, MAX_WEEKLY_HOURS: 168, MIN_WEEKS: 1, MAX_WEEKS: 5,
+});
+
+/** Semanas por mês usadas para converter horas semanais em horas do mês (padrão). */
+const DEFAULT_WEEKS_PER_MONTH = 4;
 
 /**
  * @typedef {Object} TypeMeta
@@ -60,13 +66,10 @@ const TYPE_META = Object.freeze({
   },
   hora: {
     id: 'hora',
-    label: 'Valor/hora × horas',
+    label: 'Reajuste do valor/hora',
     chip: 'HORA',
-    formula: 'Horas simuladas × valor da hora',
-    hint: 'Valor/hora × horas: informe as horas simuladas e o valor da hora em cada mês. O orçamento usa estes valores; na página principal a diretoria pode simular outros valores de hora sem alterar nada.',
-    qtyLabel: 'Horas',
-    unitLabel: 'Valor da hora',
-    qtySuffix: ' h',
+    formula: 'Horas do mês × (valor novo − valor atual da hora)',
+    hint: 'Reajuste do valor/hora: orça só a diferença do aumento. Informe o valor atual e o novo da hora, os profissionais e as horas semanais de cada um mês a mês (horas do mês = horas semanais × semanas). Ex.: 103,5 h/sem × 4 = 414 h × (R$ 35 − R$ 30) = R$ 2.070/mês.',
   },
   progressao: {
     id: 'progressao',
@@ -88,11 +91,18 @@ const TYPE_ORDER = Object.freeze([ITEM_TYPES.FIXED, ITEM_TYPES.HEADCOUNT, ITEM_T
 const isItemType = (value) => TYPE_ORDER.includes(value);
 
 /**
- * Tipos calculados como quantidade × valor unitário (usam `hc` e `unitario`).
+ * Tipos em que o usuário informa quantidade × valor unitário (`hc` e `unitario`).
  * @param {ItemType} type Tipo.
- * @returns {boolean} true para headcount e hora.
+ * @returns {boolean} true para headcount.
  */
-const isUnitPriced = (type) => type === ITEM_TYPES.HEADCOUNT || type === ITEM_TYPES.HOURLY;
+const isUnitPriced = (type) => type === ITEM_TYPES.HEADCOUNT;
+
+/**
+ * Tipos com quantidades por mês em `qtd` (uma por progressão ou por profissional).
+ * @param {ItemType} type Tipo.
+ * @returns {boolean} true para progressão e hora.
+ */
+const usesQuantities = (type) => type === ITEM_TYPES.PROGRESSION || type === ITEM_TYPES.HOURLY;
 
 /**
  * Converte qualquer entrada em número finito não negativo arredondado a 2 casas.
@@ -133,6 +143,37 @@ const rawExtra = (drivers, qtd) => drivers.reduce(
 const progressionCost = (calc, qtd) => roundMoney((calc.base || 0) + rawExtra(calc.progressoes, qtd));
 
 /**
+ * Acréscimo por hora do reajuste (valor novo − valor atual, nunca negativo).
+ * @param {HourlyCalc} calc Parâmetros.
+ * @returns {number} Diferença por hora.
+ */
+const hourlyRateDiff = (calc) => roundMoney(Math.max(0, (calc.valorNovo || 0) - (calc.valorAtual || 0)));
+
+/**
+ * Soma das horas semanais dos profissionais no mês.
+ * @param {?number[]} qtd Horas semanais de cada profissional.
+ * @returns {number} Horas por semana.
+ */
+const weeklyHours = (qtd) => roundMoney((qtd || []).reduce((sum, value) => sum + (value || 0), 0));
+
+/**
+ * Horas do mês: horas semanais × semanas por mês.
+ * @param {HourlyCalc} calc Parâmetros.
+ * @param {?number[]} qtd Horas semanais de cada profissional.
+ * @returns {number} Horas no mês.
+ */
+const hourlyMonthHours = (calc, qtd) => roundMoney(weeklyHours(qtd) * (calc.semanasMes || 0));
+
+/**
+ * Custo do reajuste no mês: horas do mês × (valor novo − valor atual).
+ * Mesma fórmula do servidor (02_Validation.gs) e da memória de cálculo do Excel.
+ * @param {HourlyCalc} calc Parâmetros.
+ * @param {?number[]} qtd Horas semanais de cada profissional.
+ * @returns {number} Custo.
+ */
+const hourlyMonthCost = (calc, qtd) => unitCost(hourlyMonthHours(calc, qtd), hourlyRateDiff(calc));
+
+/**
  * Custo de um mês conforme o tipo do item.
  * @param {MonthEntry} month Mês.
  * @param {Pick<BudgetItem, 'tipo'|'calculo'>} item Item (tipo e parâmetros).
@@ -140,6 +181,9 @@ const progressionCost = (calc, qtd) => roundMoney((calc.base || 0) + rawExtra(ca
  */
 const monthCost = (month, item) => {
   if (isUnitPriced(item.tipo)) return unitCost(month.hc, month.unitario);
+  if (item.tipo === ITEM_TYPES.HOURLY && item.calculo) {
+    return hourlyMonthCost(/** @type {HourlyCalc} */ (item.calculo), month.qtd);
+  }
   if (item.tipo === ITEM_TYPES.PROGRESSION && item.calculo) {
     return progressionCost(/** @type {ProgressionCalc} */ (item.calculo), month.qtd);
   }
@@ -155,10 +199,18 @@ const monthCost = (month, item) => {
 const normalizeCalc = (type, calc) => {
   const source = calc && typeof calc === 'object' ? calc : {};
   if (type === ITEM_TYPES.HOURLY) {
-    const raw = source.valorAtual;
-    const current = Number(raw);
-    const missing = raw === null || raw === undefined || raw === '';
-    return { valorAtual: missing || !Number.isFinite(current) || current < 0 ? null : roundMoney(current) };
+    const people = Array.isArray(source.profissionais) ? source.profissionais : [];
+    const weeks = Number(source.semanasMes);
+    return {
+      valorAtual: toAmount(source.valorAtual),
+      valorNovo: toAmount(source.valorNovo),
+      semanasMes: Number.isFinite(weeks) && weeks >= CALC_LIMITS.MIN_WEEKS && weeks <= CALC_LIMITS.MAX_WEEKS
+        ? roundMoney(weeks)
+        : DEFAULT_WEEKS_PER_MONTH,
+      profissionais: people.slice(0, CALC_LIMITS.MAX_PROFESSIONALS).map((person) => ({
+        nome: String((person && person.nome) || '').slice(0, CALC_LIMITS.DRIVER_NAME),
+      })),
+    };
   }
   if (type === ITEM_TYPES.PROGRESSION) {
     const drivers = Array.isArray(source.progressoes) ? source.progressoes : [];
@@ -189,6 +241,13 @@ const normalizeMonth = (month, type, calc) => {
       valor: unitCost(hc, unitario), hc, unitario, qtd: null,
     };
   }
+  if (type === ITEM_TYPES.HOURLY) {
+    const hourly = /** @type {HourlyCalc} */ (calc);
+    const qtd = hourly.profissionais.map((_, index) => toAmount(Array.isArray(source.qtd) ? source.qtd[index] : 0));
+    return {
+      valor: hourlyMonthCost(hourly, qtd), hc: hourlyMonthHours(hourly, qtd), unitario: hourlyRateDiff(hourly), qtd,
+    };
+  }
   if (type === ITEM_TYPES.PROGRESSION) {
     const progression = /** @type {ProgressionCalc} */ (calc);
     const qtd = progression.progressoes.map((_, index) => toAmount(Array.isArray(source.qtd) ? source.qtd[index] : 0));
@@ -210,18 +269,22 @@ const normalizeMonth = (month, type, calc) => {
 const emptyMonths = (type, calc) => Array.from({ length: MONTHS }, () => normalizeMonth({}, type, calc));
 
 /**
- * Recalcula `valor` de todos os meses (após mudar base/valores das progressões, por ex.).
+ * Recalcula os meses (após mudar base/valores das progressões ou valores/semanas da hora).
  * @param {Pick<BudgetItem, 'tipo'|'calculo'|'meses'>} item Item (mutado).
  * @returns {void}
  */
 const recomputeMonths = (item) => {
+  if (item.tipo === ITEM_TYPES.HOURLY) {
+    item.meses = item.meses.map((month) => normalizeMonth(month, item.tipo, item.calculo));
+    return;
+  }
   item.meses.forEach((month) => { month.valor = monthCost(month, item); });
 };
 
 /**
  * Converte o item para outro tipo de cálculo.
- * Preserva o custo de cada mês quando possível (fixo ⇄ por unidade); headcount ⇄ hora mantém
- * quantidades e valores; para progressão, a base parte do custo de Janeiro (sem progressões).
+ * Preserva o custo de cada mês quando possível (fixo ⇄ headcount; hora → fixo/headcount);
+ * para progressão, a base parte do custo de Janeiro (sem progressões); hora começa vazio.
  * @param {Pick<BudgetItem, 'tipo'|'calculo'|'meses'>} item Item atual.
  * @param {ItemType} to Novo tipo.
  * @returns {{tipo: ItemType, calculo: ItemCalc, meses: MonthEntry[]}} Dados convertidos.
@@ -236,6 +299,8 @@ const convertItem = (item, to) => {
       : normalizeMonth({ hc: 1, unitario: costs[index] }, to, calculo)));
   } else if (to === ITEM_TYPES.PROGRESSION) {
     if (item.tipo !== to) /** @type {ProgressionCalc} */ (calculo).base = costs[0];
+    meses = item.meses.map((month) => normalizeMonth(item.tipo === to ? month : {}, to, calculo));
+  } else if (to === ITEM_TYPES.HOURLY) {
     meses = item.meses.map((month) => normalizeMonth(item.tipo === to ? month : {}, to, calculo));
   } else {
     meses = costs.map((valor) => normalizeMonth({ valor }, to, calculo));
@@ -268,6 +333,7 @@ const monthBreakdown = (item, index) => {
   if (isUnitPriced(item.tipo)) {
     return `${formatQuantity(month.hc)}${TYPE_META[item.tipo].qtySuffix} × ${formatDecimal(month.unitario)}`;
   }
+  if (item.tipo === ITEM_TYPES.HOURLY) return `${formatQuantity(month.hc)} h × ${formatDecimal(month.unitario)}`;
   if (item.tipo !== ITEM_TYPES.PROGRESSION) return null;
   const { progressoes } = /** @type {ProgressionCalc} */ (item.calculo);
   if (progressoes.length === 0) return 'base';
@@ -288,6 +354,10 @@ const monthFormula = (item, index) => {
     const meta = TYPE_META[item.tipo];
     return `${meta.qtyLabel}: ${formatQuantity(month.hc)}${meta.qtySuffix} × ${formatMoney(month.unitario)} = ${total}`;
   }
+  if (item.tipo === ITEM_TYPES.HOURLY) {
+    const calc = /** @type {HourlyCalc} */ (item.calculo);
+    return `${formatQuantity(weeklyHours(month.qtd))} h/sem × ${formatQuantity(calc.semanasMes)} sem = ${formatQuantity(month.hc)} h × (${formatMoney(calc.valorNovo)} − ${formatMoney(calc.valorAtual)}) = ${total}`;
+  }
   if (item.tipo !== ITEM_TYPES.PROGRESSION) return null;
   const calc = /** @type {ProgressionCalc} */ (item.calculo);
   const parts = calc.progressoes.map((driver, driverIndex) => `${driver.nome || 'Progressão'}: ${formatQuantity(month.qtd[driverIndex])} × ${formatMoney(driver.unitario)}`);
@@ -295,27 +365,33 @@ const monthFormula = (item, index) => {
 };
 
 /**
- * Totais de um item por hora.
+ * Totais de um item de reajuste do valor/hora.
  * @param {BudgetItem} item Item do tipo hora.
- * @returns {{hours: number, budget: number, averageRate: number, uniformRate: ?number}} Totais.
+ * @returns {{hours: number, budget: number, atCurrent: number, atNew: number}} Horas no ano, custo do
+ *   reajuste orçado e gasto total das horas com o valor atual e com o valor novo.
  */
 const hourlyTotals = (item) => {
+  const calc = /** @type {HourlyCalc} */ (item.calculo);
   const hours = roundMoney(item.meses.reduce((sum, month) => sum + (month.hc || 0), 0));
-  const budget = roundMoney(item.meses.reduce((sum, month) => sum + monthCost(month, item), 0));
-  const rates = item.meses.filter((month) => (month.hc || 0) > 0).map((month) => month.unitario || 0);
-  const uniformRate = rates.length > 0 && rates.every((rate) => rate === rates[0]) ? rates[0] : null;
+  const totalAt = (rate) => roundMoney(item.meses.reduce((sum, month) => sum + unitCost(month.hc, rate), 0));
   return {
-    hours, budget, averageRate: hours > 0 ? roundMoney(budget / hours) : 0, uniformRate,
+    hours,
+    budget: roundMoney(item.meses.reduce((sum, month) => sum + monthCost(month, item), 0)),
+    atCurrent: totalAt(calc.valorAtual),
+    atNew: totalAt(calc.valorNovo),
   };
 };
 
 /**
- * Custo anual simulado com outro valor de hora (mesmas horas de cada mês).
+ * Custo anual do reajuste simulando outro valor novo da hora (mesmas horas de cada mês).
  * @param {BudgetItem} item Item do tipo hora.
- * @param {number} rate Valor da hora simulado.
+ * @param {number} rate Valor novo da hora simulado.
  * @returns {number} Total do ano.
  */
-const simulateHourly = (item, rate) => roundMoney(item.meses.reduce((sum, month) => sum + unitCost(month.hc, rate), 0));
+const simulateHourly = (item, rate) => {
+  const diff = roundMoney(Math.max(0, rate - /** @type {HourlyCalc} */ (item.calculo).valorAtual));
+  return roundMoney(item.meses.reduce((sum, month) => sum + unitCost(month.hc, diff), 0));
+};
 
 /**
  * Linhas que explicam o cálculo do item (bloco "Cálculo" da linha de detalhe e memória do Excel).
@@ -332,13 +408,15 @@ const calcSummary = (item) => {
     ];
   }
   if (item.tipo === ITEM_TYPES.HOURLY) {
+    const calc = /** @type {HourlyCalc} */ (item.calculo);
     const totals = hourlyTotals(item);
-    const current = /** @type {HourlyCalc} */ (item.calculo).valorAtual;
-    const rate = rangeText(item.meses.map((month) => month.unitario || 0), formatMoney);
+    const people = calc.profissionais.map((person, index) => `${person.nome || `Profissional ${index + 1}`} ${rangeText(item.meses.map((month) => month.qtd[index] || 0), formatQuantity)}`);
     return [
       meta.formula,
-      `Valor da hora orçado: ${rate}${current !== null ? ` (atual: ${formatMoney(current)})` : ''}`,
-      `Horas simuladas: ${formatQuantity(totals.hours)} h no ano · média ${formatQuantity(roundMoney(totals.hours / MONTHS))} h/mês`,
+      `Valor da hora: ${formatMoney(calc.valorAtual)} → ${formatMoney(calc.valorNovo)} (+${formatMoney(hourlyRateDiff(calc))}/h)`,
+      ...(people.length > 0 ? [`Horas semanais: ${people.join(' · ')} (× ${formatQuantity(calc.semanasMes)} semanas/mês)`] : []),
+      `Horas: ${formatQuantity(totals.hours)} h no ano · média ${formatQuantity(roundMoney(totals.hours / MONTHS))} h/mês`,
+      `Gasto total dessas horas no ano: ${formatMoney(totals.atCurrent)} → ${formatMoney(totals.atNew)}`,
     ];
   }
   if (item.tipo === ITEM_TYPES.PROGRESSION) {
@@ -356,11 +434,16 @@ export {
   MONTHS,
   ITEM_TYPES,
   CALC_LIMITS,
+  DEFAULT_WEEKS_PER_MONTH,
   TYPE_META,
   TYPE_ORDER,
   isItemType,
   isUnitPriced,
+  usesQuantities,
   unitCost,
+  hourlyRateDiff,
+  weeklyHours,
+  hourlyMonthHours,
   progressionCost,
   monthCost,
   normalizeCalc,

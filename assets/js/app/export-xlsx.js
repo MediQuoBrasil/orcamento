@@ -3,7 +3,7 @@
  * - Aba "Orçamento": categorias com subtotais (fórmulas SUM), itens, status/decisão e totais por
  *   status (SUMIFS). Editar um valor no Excel atualiza os totais.
  * - Aba "Memória de cálculo": quantidades, valores unitários e fórmulas dos itens calculados
- *   (headcount, valor/hora × horas e base + progressão).
+ *   (headcount, reajuste do valor/hora e base + progressão).
  * Toda fórmula é gravada com o resultado já calculado, para abrir certo em qualquer leitor.
  * Textos entram como células de texto (nunca como fórmula): sem risco de injeção de fórmula.
  */
@@ -13,7 +13,7 @@ import {
   itemMonthValues, itemYearTotal, sumItems, summarize, sortedCategories, itemsOfCategory, STATUS,
 } from '../core/model.js';
 import {
-  ITEM_TYPES, TYPE_META, isUnitPriced, unitCost, monthCost,
+  ITEM_TYPES, TYPE_META, isUnitPriced, monthCost,
 } from '../core/calc.js';
 import { loadVendorScript } from './vendor-loader.js';
 import { downloadBlob, fileNameFor } from './download.js';
@@ -279,13 +279,49 @@ const writeMemoItem = (ws, start, category, item) => {
   const sumOf = (rowNumber, result) => formula(`SUM(E${rowNumber}:P${rowNumber})`, result);
   const costs = item.meses.map((month) => monthCost(month, item));
 
+  if (item.tipo === ITEM_TYPES.HOURLY) {
+    const calc = /** @type {HourlyCalc} */ (item.calculo);
+    const currentRow = r;
+    writeMemoRow(ws, currentRow, { label: 'Valor atual da hora (R$)', unit: calc.valorAtual, values: [] });
+    const newRow = currentRow + 1;
+    writeMemoRow(ws, newRow, { label: 'Valor novo da hora (R$)', unit: calc.valorNovo, values: [] });
+    const weeksRow = newRow + 1;
+    writeMemoRow(ws, weeksRow, { label: 'Semanas por mês', unit: calc.semanasMes, values: [] });
+    ws.getRow(weeksRow).getCell(3).numFmt = 'General';
+    calc.profissionais.forEach((person, index) => {
+      writeMemoRow(ws, weeksRow + 1 + index, {
+        label: `Horas/semana · ${person.nome || `Profissional ${index + 1}`}`,
+        values: item.meses.map((month) => month.qtd[index] || 0),
+        money: false,
+      });
+    });
+    const people = calc.profissionais.length;
+    const hoursRow = weeksRow + 1 + people;
+    const hours = item.meses.map((month) => month.hc || 0);
+    writeMemoRow(ws, hoursRow, {
+      label: 'Horas no mês',
+      values: people === 0 ? hours : months.map((letter, index) => formula(
+        `ROUND(SUM(${letter}${weeksRow + 1}:${letter}${hoursRow - 1})*$C$${weeksRow},2)`,
+        hours[index],
+      )),
+      total: sumOf(hoursRow, roundMoney(hours.reduce((sum, value) => sum + value, 0))),
+      money: false,
+    });
+    const costRow = hoursRow + 1;
+    writeMemoRow(ws, costRow, {
+      label: 'Custo do reajuste (R$)',
+      values: months.map((letter, index) => formula(`ROUND(${letter}${hoursRow}*MAX(0,$C$${newRow}-$C$${currentRow}),2)`, costs[index])),
+      total: sumOf(costRow, costs.reduce((sum, value) => sum + value, 0)),
+    });
+    ws.getRow(costRow).font = { bold: true };
+    return costRow + 2;
+  }
+
   if (isUnitPriced(item.tipo)) {
     const meta = TYPE_META[item.tipo];
-    const isHourly = item.tipo === ITEM_TYPES.HOURLY;
     const qtyRow = r;
-    const hours = item.meses.reduce((sum, month) => sum + (month.hc || 0), 0);
     writeMemoRow(ws, qtyRow, {
-      label: isHourly ? 'Horas simuladas' : meta.qtyLabel, values: item.meses.map((month) => month.hc), total: isHourly ? sumOf(qtyRow, hours) : null, money: false,
+      label: meta.qtyLabel, values: item.meses.map((month) => month.hc), money: false,
     });
     const unitRow = qtyRow + 1;
     writeMemoRow(ws, unitRow, { label: `${meta.unitLabel} (R$)`, values: item.meses.map((month) => month.unitario) });
@@ -296,28 +332,7 @@ const writeMemoItem = (ws, start, category, item) => {
       total: sumOf(costRow, costs.reduce((sum, value) => sum + value, 0)),
     });
     ws.getRow(costRow).font = { bold: true };
-    r = costRow + 1;
-    const { valorAtual } = isHourly ? /** @type {HourlyCalc} */ (item.calculo) : { valorAtual: null };
-    if (valorAtual !== null) {
-      const currentRow = r;
-      writeMemoRow(ws, currentRow, { label: 'Valor da hora atual (R$) · referência', values: item.meses.map(() => valorAtual) });
-      const currentCosts = item.meses.map((month) => unitCost(month.hc, valorAtual));
-      const currentCostRow = currentRow + 1;
-      writeMemoRow(ws, currentCostRow, {
-        label: 'Custo com o valor atual (R$)',
-        values: months.map((letter, index) => formula(`ROUND(${letter}${qtyRow}*${letter}${currentRow},2)`, currentCosts[index])),
-        total: sumOf(currentCostRow, currentCosts.reduce((sum, value) => sum + value, 0)),
-      });
-      const impactRow = currentCostRow + 1;
-      const impacts = costs.map((value, index) => roundMoney(value - currentCosts[index]));
-      writeMemoRow(ws, impactRow, {
-        label: 'Impacto do valor orçado vs. atual (R$)',
-        values: months.map((letter, index) => formula(`${letter}${costRow}-${letter}${currentCostRow}`, impacts[index])),
-        total: sumOf(impactRow, impacts.reduce((sum, value) => sum + value, 0)),
-      });
-      r = impactRow + 1;
-    }
-    return r + 1;
+    return costRow + 2;
   }
 
   const calc = /** @type {ProgressionCalc} */ (item.calculo);
@@ -363,7 +378,7 @@ const buildMemoSheet = (workbook, snapshot) => {
     views: [{ state: 'frozen', xSplit: 2, ySplit: HEADER_ROW }],
   });
   ws.columns = [34, 36, 15, 16, ...MONTHS_SHORT.map(() => 12)].map((width) => ({ width }));
-  writeTitle(ws, 'Memória de cálculo', 'Itens com headcount, valor/hora × horas ou base + progressão. Linhas "Custo" são fórmulas.');
+  writeTitle(ws, 'Memória de cálculo', 'Itens com headcount, reajuste do valor/hora ou base + progressão. Linhas "Custo" são fórmulas.');
   writeHeader(ws, HEADER_ROW, ['Item', 'Componente', 'Valor por unidade', 'Ano', ...MONTHS_SHORT]);
   let rowNumber = HEADER_ROW + 1;
   entries.forEach(({ category, item }) => { rowNumber = writeMemoItem(ws, rowNumber, category, item); });
