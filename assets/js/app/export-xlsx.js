@@ -3,18 +3,24 @@
  * - Aba "Orçamento": categorias com subtotais (fórmulas SUM), itens, status/decisão e totais por
  *   status (SUMIFS). Editar um valor no Excel atualiza os totais.
  * - Aba "Memória de cálculo": quantidades, valores unitários e fórmulas dos itens calculados
- *   (headcount, reajuste do valor/hora e base + progressão).
+ *   (headcount, reajuste do valor/hora, base + progressão, base + % progressivo e escala de plantões).
+ * - Aba "Escala de plantões" (quando há itens desse tipo): relação semanal de plantões de cada mês.
  * Toda fórmula é gravada com o resultado já calculado, para abrir certo em qualquer leitor.
  * Textos entram como células de texto (nunca como fórmula): sem risco de injeção de fórmula.
  */
 
-import { MONTHS_SHORT, formatDateTime, roundMoney } from '../core/format.js';
+import {
+  MONTHS_SHORT, MONTHS_LONG, formatDateTime, roundMoney,
+} from '../core/format.js';
 import {
   itemMonthValues, itemYearTotal, sumItems, summarize, sortedCategories, itemsOfCategory, STATUS,
 } from '../core/model.js';
 import {
-  ITEM_TYPES, TYPE_META, isUnitPriced, monthCost, monthPercent,
+  ITEM_TYPES, TYPE_META, isUnitPriced, monthCost, monthPercent, brDate,
 } from '../core/calc.js';
+import {
+  DAYS, SUNDAY_INDEX, WEEKDAYS_SHORT, WEEKDAYS_LONG, plantaoMonthDetail, shiftHours, shiftPeriod, slotCount,
+} from '../core/plantao.js';
 import { loadVendorScript } from './vendor-loader.js';
 import { downloadBlob, fileNameFor } from './download.js';
 
@@ -24,6 +30,7 @@ import { downloadBlob, fileNameFor } from './download.js';
 /** @typedef {import('../core/types.js').ProgressionCalc} ProgressionCalc */
 /** @typedef {import('../core/types.js').HourlyCalc} HourlyCalc */
 /** @typedef {import('../core/types.js').PercentCalc} PercentCalc */
+/** @typedef {import('../core/types.js').PlantaoCalc} PlantaoCalc */
 
 const STATUS_LABEL = Object.freeze({ aprovado: 'Aprovado', pendente: 'Em análise', recusado: 'Recusado' });
 const STATUS_COLOR = Object.freeze({ aprovado: 'FF0A7D1E', pendente: 'FF9A6700', recusado: 'FFB3261E' });
@@ -259,6 +266,84 @@ const writeMemoRow = (ws, rowNumber, {
 };
 
 /**
+ * Memória de cálculo da escala de plantões: dias da vigência por dia da semana (fora feriados),
+ * feriados, horas da escala por dia, horas de plantão (SUMPRODUCT), SOS, adicional e custo em fórmulas.
+ * @param {*} ws Aba.
+ * @param {number} start Primeira linha do bloco (após o título).
+ * @param {BudgetItem} item Item do tipo plantao.
+ * @param {number[]} costs Custos mensais calculados.
+ * @returns {number} Próxima linha livre.
+ */
+const writePlantaoMemo = (ws, start, item, costs) => {
+  const calc = /** @type {PlantaoCalc} */ (item.calculo);
+  const details = item.meses.map((month, index) => plantaoMonthDetail(calc, month.qtd, index));
+  const months = MONTHS_SHORT.map((_, index) => colLetter(5 + index));
+  const sumOf = (rowNumber, result) => formula(`SUM(E${rowNumber}:P${rowNumber})`, result);
+  const total = (values) => values.reduce((sum, value) => sum + value, 0);
+  const rateRow = start;
+  writeMemoRow(ws, rateRow, { label: 'Valor da hora (R$) · plantão e SOS', unit: calc.valorHora, values: [] });
+  const pctRow = rateRow + 1;
+  writeMemoRow(ws, pctRow, { label: 'Adicional Natal/Ano Novo (%)', unit: calc.adicionalPct, values: [] });
+  ws.getRow(pctRow).getCell(3).numFmt = 'General';
+  const rangeRow = pctRow + 1;
+  writeMemoRow(ws, rangeRow, { label: 'Vigência', values: details.map((detail) => `${brDate(detail.calendario.inicio).slice(0, 5)}–${brDate(detail.calendario.fim).slice(0, 5)}`), money: false });
+  const daysRow = rangeRow + 1;
+  WEEKDAYS_LONG.forEach((day, index) => {
+    const values = details.map((detail) => detail.calendario.porDia[index]);
+    writeMemoRow(ws, daysRow + index, {
+      label: `Dias · ${day}`, values, total: sumOf(daysRow + index, total(values)), money: false,
+    });
+  });
+  const holidayRow = daysRow + DAYS;
+  const holidayCounts = details.map((detail) => detail.calendario.feriados.length);
+  writeMemoRow(ws, holidayRow, {
+    label: 'Dias · Feriados (escala de domingo)', values: holidayCounts, total: sumOf(holidayRow, total(holidayCounts)), money: false,
+  });
+  const hoursRow = holidayRow + 1;
+  WEEKDAYS_LONG.forEach((day, index) => {
+    writeMemoRow(ws, hoursRow + index, {
+      label: `Horas da escala · ${index === SUNDAY_INDEX ? 'Domingo/Feriado' : day}`,
+      values: details.map((detail) => detail.horasDia[index]),
+      money: false,
+    });
+  });
+  const plantaoRow = hoursRow + DAYS;
+  const lastDay = daysRow + DAYS - 1;
+  const lastHours = hoursRow + DAYS - 1;
+  const plantaoHours = details.map((detail) => detail.horasPlantao);
+  writeMemoRow(ws, plantaoRow, {
+    label: 'Horas de plantão no mês',
+    values: months.map((letter, index) => formula(
+      `SUMPRODUCT(${letter}${daysRow}:${letter}${lastDay},${letter}${hoursRow}:${letter}${lastHours})+${letter}${holidayRow}*${letter}${lastHours}`,
+      plantaoHours[index],
+    )),
+    total: sumOf(plantaoRow, total(plantaoHours)),
+    money: false,
+  });
+  const sosRow = plantaoRow + 1;
+  const sos = details.map((detail) => detail.horasSos);
+  writeMemoRow(ws, sosRow, {
+    label: 'Horas de SOS', values: sos, total: sumOf(sosRow, total(sos)), money: false,
+  });
+  const extraRow = sosRow + 1;
+  const extra = details.map((detail) => detail.horasAdicional);
+  writeMemoRow(ws, extraRow, {
+    label: 'Horas com adicional Natal/Ano Novo', values: extra, total: sumOf(extraRow, total(extra)), money: false,
+  });
+  const costRow = extraRow + 1;
+  writeMemoRow(ws, costRow, {
+    label: 'Custo (R$)',
+    values: months.map((letter, index) => formula(
+      `ROUND(${letter}${plantaoRow}*$C$${rateRow}+${letter}${sosRow}*$C$${rateRow}+${letter}${extraRow}*$C$${rateRow}*$C$${pctRow}/100,2)`,
+      costs[index],
+    )),
+    total: sumOf(costRow, total(costs)),
+  });
+  ws.getRow(costRow).font = { bold: true };
+  return costRow + 2;
+};
+
+/**
  * Bloco de um item calculado na memória de cálculo.
  * @param {*} ws Aba.
  * @param {number} start Linha inicial.
@@ -317,6 +402,8 @@ const writeMemoItem = (ws, start, category, item) => {
     ws.getRow(costRow).font = { bold: true };
     return costRow + 2;
   }
+
+  if (item.tipo === ITEM_TYPES.PLANTAO) return writePlantaoMemo(ws, r, item, costs);
 
   if (item.tipo === ITEM_TYPES.PERCENT) {
     const calc = /** @type {PercentCalc} */ (item.calculo);
@@ -397,10 +484,75 @@ const buildMemoSheet = (workbook, snapshot) => {
     views: [{ state: 'frozen', xSplit: 2, ySplit: HEADER_ROW }],
   });
   ws.columns = [34, 36, 15, 16, ...MONTHS_SHORT.map(() => 12)].map((width) => ({ width }));
-  writeTitle(ws, 'Memória de cálculo', 'Itens com headcount, reajuste do valor/hora, base + progressão ou base + % progressivo. Linhas "Custo" são fórmulas.');
+  writeTitle(ws, 'Memória de cálculo', 'Itens com headcount, reajuste do valor/hora, base + progressão, base + % progressivo ou escala de plantões. Linhas "Custo" são fórmulas.');
   writeHeader(ws, HEADER_ROW, ['Item', 'Componente', 'Valor por unidade', 'Ano', ...MONTHS_SHORT]);
   let rowNumber = HEADER_ROW + 1;
   entries.forEach(({ category, item }) => { rowNumber = writeMemoItem(ws, rowNumber, category, item); });
+};
+
+/**
+ * Aba "Escala de plantões": para cada item desse tipo, a relação semanal de cada mês (plantonistas por
+ * plantão e dia, horas por dia e por semana em fórmulas) — material para justificar o custo.
+ * @param {*} workbook Workbook.
+ * @param {BudgetSnapshot} snapshot Snapshot.
+ * @returns {void}
+ */
+const buildPlantaoSheet = (workbook, snapshot) => {
+  const entries = sortedCategories(snapshot).flatMap((category) => itemsOfCategory(snapshot, category.id)
+    .filter((item) => item.tipo === ITEM_TYPES.PLANTAO)
+    .map((item) => ({ category, item })));
+  if (entries.length === 0) return;
+  const ws = workbook.addWorksheet('Escala de plantões', { views: [{ state: 'frozen', ySplit: HEADER_ROW }] });
+  ws.columns = [30, 12, 8, ...WEEKDAYS_SHORT.map(() => 9), 11].map((width) => ({ width }));
+  writeTitle(ws, 'Escala de plantões', 'Relação semanal de cada mês: plantonistas por plantão e dia (Dom/Fer vale para domingos e feriados). Horas em fórmulas.');
+  const labels = ['Plantão', 'Período', 'h', ...WEEKDAYS_SHORT.map((day, index) => (index === SUNDAY_INDEX ? 'Dom/Fer' : day)), 'h/semana'];
+  writeHeader(ws, HEADER_ROW, labels);
+  const firstDayCol = 4;
+  const lastDayCol = firstDayCol + DAYS - 1;
+  const weekCol = lastDayCol + 1;
+  let r = HEADER_ROW + 1;
+  entries.forEach(({ category, item }) => {
+    const calc = /** @type {PlantaoCalc} */ (item.calculo);
+    item.meses.forEach((month, monthIndex) => {
+      const detail = plantaoMonthDetail(calc, month.qtd, monthIndex);
+      const head = ws.getRow(r);
+      head.getCell(1).value = `${item.nome} · ${MONTHS_LONG[monthIndex]} (${brDate(detail.calendario.inicio)} a ${brDate(detail.calendario.fim)}) · ${detail.horasSemana} h/semana · ${detail.horasPlantao} h no mês`;
+      for (let col = 1; col <= weekCol; col += 1) {
+        head.getCell(col).font = { bold: true };
+        head.getCell(col).fill = solid(categoryTint(category.cor, 0.14));
+      }
+      r += 1;
+      const first = r;
+      calc.plantoes.forEach((shift, shiftIndex) => {
+        const row = ws.getRow(r);
+        row.getCell(1).value = shift.nome;
+        row.getCell(2).value = shiftPeriod(shift);
+        row.getCell(3).value = shiftHours(shift);
+        let count = 0;
+        for (let day = 0; day < DAYS; day += 1) {
+          const value = slotCount(month.qtd, shiftIndex, day);
+          count += value;
+          row.getCell(firstDayCol + day).value = value;
+        }
+        row.getCell(weekCol).value = formula(`C${r}*SUM(${colLetter(firstDayCol)}${r}:${colLetter(lastDayCol)}${r})`, count * shiftHours(shift));
+        r += 1;
+      });
+      const last = r - 1;
+      const foot = ws.getRow(r);
+      foot.getCell(1).value = 'Horas por dia';
+      for (let day = 0; day < DAYS; day += 1) {
+        const letter = colLetter(firstDayCol + day);
+        foot.getCell(firstDayCol + day).value = calc.plantoes.length > 0
+          ? formula(`SUMPRODUCT($C${first}:$C${last},${letter}${first}:${letter}${last})`, detail.horasDia[day])
+          : 0;
+      }
+      foot.getCell(weekCol).value = calc.plantoes.length > 0
+        ? formula(`SUM(${colLetter(weekCol)}${first}:${colLetter(weekCol)}${last})`, detail.horasSemana)
+        : 0;
+      foot.font = { bold: true };
+      r += 2;
+    });
+  });
 };
 
 /**
@@ -423,6 +575,7 @@ const exportXlsx = async (snapshot, { reviewer }) => {
     .filter(Boolean).join(' · ');
   buildBudgetSheet(workbook, snapshot, subtitle);
   buildMemoSheet(workbook, snapshot);
+  buildPlantaoSheet(workbook, snapshot);
   const buffer = await workbook.xlsx.writeBuffer();
   downloadBlob(
     new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }),

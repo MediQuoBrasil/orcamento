@@ -197,7 +197,7 @@ const openCellEditor = (anchor, item, monthIndex, { onSave }) => {
       result.textContent = '—';
       return;
     }
-    const cost = normalizeMonth(values, item.tipo, item.calculo).valor;
+    const cost = normalizeMonth(values, item.tipo, item.calculo, monthIndex).valor;
     const months = replicate.checked ? 12 - monthIndex : 1;
     result.textContent = months > 1 ? `${formatMoney(cost)} × ${months} meses` : formatMoney(cost);
   };

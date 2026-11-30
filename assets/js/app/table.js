@@ -13,6 +13,7 @@ import {
   ITEM_TYPES, TYPE_META, monthBreakdown, monthFormula, calcSummary,
 } from '../core/calc.js';
 import { sparkBars } from '../core/charts.js';
+import { monthTabs, monthPanel, yearTable } from '../core/plantao-ui.js';
 
 /** @typedef {import('../core/types.js').BudgetSnapshot} BudgetSnapshot */
 /** @typedef {import('../core/types.js').BudgetItem} BudgetItem */
@@ -38,6 +39,9 @@ import { sparkBars } from '../core/charts.js';
  * @property {function(Category, BudgetItem[]): void} onApproveCategory
  * @property {function(HTMLElement, BudgetItem): void} onSimulate Simulador de valor da hora.
  */
+
+/** Mês aberto no painel da escala de plantões de cada item (sobrevive às re-renderizações). */
+const plantaoSelection = new Map();
 
 const STATUS_META = Object.freeze({
   [STATUS.APPROVED]: { label: 'Aprovado', cls: 'pill-good', iconName: 'check' },
@@ -362,12 +366,52 @@ const renderItemRow = (item, category, grandTotal, state, handlers) => {
 };
 
 /**
+ * Painel da escala de plantões na linha de detalhe: seletor de mês, relação semanal do mês, memória de
+ * cálculo, curva de calor e resumo do ano — o material para justificar o custo.
+ * @param {BudgetItem} item Item do tipo plantao.
+ * @param {TableState} state Estado.
+ * @param {TableHandlers} handlers Handlers.
+ * @returns {HTMLElement} Painel.
+ */
+const renderPlantaoDetail = (item, state, handlers) => {
+  const wrap = h('div', { class: 'detail-block pl-detail' });
+  const editable = state.canEdit && !state.busyIds.has(item.id);
+  const paint = () => {
+    const index = plantaoSelection.get(item.id) || 0;
+    const select = (next) => {
+      plantaoSelection.set(item.id, next);
+      paint();
+    };
+    clear(wrap).append(
+      h(
+        'div',
+        { class: 'pl-detail-head' },
+        h('h4', { text: 'Escala de plantões' }),
+        monthTabs({ selected: index, onSelect: select, label: `Mês da escala de ${item.nome}` }),
+        editable && h('button', {
+          type: 'button',
+          class: 'btn btn-secondary btn-sm',
+          onClick: (event) => handlers.onEditCell(/** @type {HTMLElement} */ (event.currentTarget), item, index),
+        }, icon('edit', 14), `Editar ${MONTHS_LONG[index]}`),
+      ),
+      monthPanel({ calc: item.calculo, qtd: item.meses[index].qtd, monthIndex: index }),
+      h('div', { class: 'pl-section-title', text: 'Resumo do ano' }),
+      yearTable({ item, selected: index, onSelect: select }),
+    );
+  };
+  paint();
+  return wrap;
+};
+
+/**
  * Linha expandida com justificativa e dados da decisão.
  * @param {BudgetItem} item Item.
  * @param {number} colspan Colunas.
+ * @param {TableState} state Estado.
+ * @param {TableHandlers} handlers Handlers.
  * @returns {HTMLTableRowElement} Linha.
  */
-const renderDetailRow = (item, colspan) => {
+const renderDetailRow = (item, colspan, state, handlers) => {
   const decided = item.status !== STATUS.PENDING;
   const decisionText = decided
     ? `${STATUS_META[item.status].label}${item.decididoPor ? ` por ${item.decididoPor}` : ''}${item.decididoEm ? ` em ${formatDateTime(item.decididoEm)}` : ''}.`
@@ -410,6 +454,7 @@ const renderDetailRow = (item, colspan) => {
           h('p', { text: decisionText }),
           reason,
         ),
+        item.tipo === ITEM_TYPES.PLANTAO && renderPlantaoDetail(item, state, handlers),
       ),
     ),
   );
@@ -472,7 +517,7 @@ const renderTable = (table, state, handlers, { headTable, footTable }) => {
     if (state.collapsed.has(category.id)) return;
     items.forEach((item) => {
       tbody.appendChild(renderItemRow(item, category, grandTotal, state, handlers));
-      if (state.expanded.has(item.id)) tbody.appendChild(renderDetailRow(item, colspan));
+      if (state.expanded.has(item.id)) tbody.appendChild(renderDetailRow(item, colspan, state, handlers));
     });
   });
 
