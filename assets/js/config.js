@@ -15,7 +15,7 @@
 
 /** @type {Readonly<AppSettings>} */
 const APP_SETTINGS = Object.freeze({
-  API_URL: '',
+  API_URL: 'https://script.google.com/macros/s/AKfycbycKgH2H84x20t-uPTpiKRgc4K-j_eCoz8BYCgJ-RVUwfas6MyH7jYEuqwT8AZMhQmsMA/exec',
   REQUEST_TIMEOUT_MS: 30000,
   RETRY_ATTEMPTS: 3,
   POLL_INTERVAL_MS: 60000,
