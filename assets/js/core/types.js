@@ -8,14 +8,42 @@
  */
 
 /**
- * @typedef {'fixo'|'headcount'} ItemType
+ * Como o custo do item é calculado:
+ * - `fixo`: valor informado mês a mês;
+ * - `headcount`: quantidade (pessoas/licenças) × valor unitário;
+ * - `hora`: horas simuladas × valor da hora;
+ * - `progressao`: valor base mensal + Σ (quantidade × valor unitário) de cada progressão.
+ * @typedef {'fixo'|'headcount'|'hora'|'progressao'} ItemType
  */
 
 /**
  * @typedef {Object} MonthEntry
- * @property {number} valor Custo do mês (para headcount = hc × unitario).
- * @property {?number} hc Headcount (apenas headcount).
- * @property {?number} unitario Valor unitário (apenas headcount).
+ * @property {number} valor Custo final do mês (sempre recalculado nos tipos calculados).
+ * @property {?number} hc Quantidade: headcount (headcount) ou horas (hora). null nos demais tipos.
+ * @property {?number} unitario Valor unitário (headcount) ou valor da hora (hora). null nos demais tipos.
+ * @property {?number[]} qtd Quantidade de cada progressão no mês (progressao). null nos demais tipos.
+ */
+
+/**
+ * @typedef {Object} ProgressionDriver
+ * @property {string} nome Ex.: "Profissional adicional".
+ * @property {number} unitario Valor somado por unidade (ex.: 4,70).
+ */
+
+/**
+ * Parâmetros do item que não variam por mês.
+ * @typedef {Object} HourlyCalc
+ * @property {?number} valorAtual Valor da hora vigente hoje (referência para comparar o reajuste).
+ */
+
+/**
+ * @typedef {Object} ProgressionCalc
+ * @property {number} base Valor base mensal.
+ * @property {ProgressionDriver[]} progressoes Progressões (0 a 6).
+ */
+
+/**
+ * @typedef {(HourlyCalc|ProgressionCalc|null)} ItemCalc
  */
 
 /**
@@ -46,10 +74,11 @@
  * @property {string} nome
  * @property {string} detalhe
  * @property {ItemType} tipo
+ * @property {ItemCalc} calculo Parâmetros fixos do cálculo (hora e progressao); null nos demais.
  * @property {number} ordem
  * @property {string} justificativa
  * @property {DecisionStatus} status
- * @property {string} motivoRecusa
+ * @property {string} motivoDecisao Justificativa opcional de quem aprovou/recusou.
  * @property {string} decididoPor
  * @property {string} decididoEm
  * @property {string} criadoEm

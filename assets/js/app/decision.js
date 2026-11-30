@@ -1,67 +1,115 @@
 /**
- * @fileoverview Diálogos de decisão: recusa com justificativa opcional e identificação do avaliador.
+ * @fileoverview Confirmação de decisões: aprovar, recusar ou voltar para análise.
+ * Aprovar e recusar aceitam uma justificativa opcional, gravada na planilha (motivoDecisao) e no histórico.
  */
 
 import { h } from '../core/dom.js';
 import { openModal } from '../core/ui.js';
-import { formatMoney } from '../core/format.js';
-import { itemYearTotal } from '../core/model.js';
+import { formatMoney, formatDateTime } from '../core/format.js';
+import { itemYearTotal, STATUS } from '../core/model.js';
 
 /** @typedef {import('../core/types.js').BudgetItem} BudgetItem */
+/** @typedef {import('../core/types.js').DecisionStatus} DecisionStatus */
 
 const REASON_MAX = 1000;
-const AUTHOR_MAX = 80;
 
 /**
- * Pergunta o motivo (opcional) da recusa.
- * @param {BudgetItem} item Item.
- * @returns {Promise<?string>} Motivo ('' se vazio) ou null se cancelado.
+ * @typedef {Object} DecisionRequest
+ * @property {BudgetItem[]} items Itens afetados (um ou vários).
+ * @property {DecisionStatus} status Novo status.
+ * @property {string} reviewer Nome de quem decide (exibido na dica).
+ * @property {string} [scope] Nome do grupo (ex.: categoria) quando há vários itens.
  */
-const askRejectReason = (item) => new Promise((resolve) => {
-  const textarea = /** @type {HTMLTextAreaElement} */ (h('textarea', {
-    class: 'textarea', id: 'rejectReason', maxlength: REASON_MAX, placeholder: 'Ex.: Reavaliar no 2º semestre conforme crescimento da receita.',
+
+/**
+ * @typedef {Object} DecisionCopy
+ * @property {string} title
+ * @property {string} text
+ * @property {string} confirmLabel
+ * @property {string} variant Classe do botão de confirmação.
+ * @property {?string} noteLabel Rótulo da justificativa (null = sem campo).
+ * @property {string} placeholder
+ */
+
+/**
+ * Textos do modal conforme a decisão.
+ * @param {DecisionRequest} request Pedido.
+ * @returns {DecisionCopy} Textos.
+ */
+const decisionCopy = ({ items, status, scope }) => {
+  const many = items.length > 1;
+  const total = formatMoney(items.reduce((sum, item) => sum + itemYearTotal(item), 0));
+  const subject = many ? `${items.length} itens${scope ? ` de "${scope}"` : ''}` : `"${items[0].nome}"`;
+  if (status === STATUS.APPROVED) {
+    return {
+      title: `Aprovar ${subject}?`,
+      text: `${total} no ano passarão a compor o total aprovado.`,
+      confirmLabel: many ? 'Aprovar todos' : 'Aprovar',
+      variant: 'btn-success',
+      noteLabel: 'Justificativa da aprovação (opcional)',
+      placeholder: 'Ex.: Alinhado ao crescimento previsto de atendimentos.',
+    };
+  }
+  if (status === STATUS.REJECTED) {
+    return {
+      title: `Recusar ${subject}?`,
+      text: `${total} no ano deixarão de compor o total aprovado.`,
+      confirmLabel: many ? 'Recusar todos' : 'Recusar',
+      variant: 'btn-danger',
+      noteLabel: 'Justificativa da recusa (opcional)',
+      placeholder: 'Ex.: Reavaliar no 2º semestre conforme crescimento da receita.',
+    };
+  }
+  const [first] = items;
+  const current = first.status === STATUS.APPROVED ? 'Aprovado' : 'Recusado';
+  const who = first.decididoPor ? ` por ${first.decididoPor}` : '';
+  const when = first.decididoEm ? ` em ${formatDateTime(first.decididoEm)}` : '';
+  return {
+    title: `Voltar ${subject} para análise?`,
+    text: many
+      ? 'As decisões atuais serão desfeitas e as justificativas registradas, removidas do item.'
+      : `A decisão atual (${current}${who}${when}) será desfeita e a justificativa registrada, removida do item.`,
+    confirmLabel: 'Voltar para análise',
+    variant: 'btn-primary',
+    noteLabel: null,
+    placeholder: '',
+  };
+};
+
+/**
+ * Pede confirmação da decisão (e a justificativa opcional).
+ * @param {DecisionRequest} request Pedido.
+ * @returns {Promise<?string>} Justificativa ('' quando vazia ou sem campo) ou null se cancelado.
+ */
+const confirmDecision = (request) => new Promise((resolve) => {
+  const copy = decisionCopy(request);
+  const fieldId = `decisionNote-${Math.random().toString(36).slice(2, 8)}`;
+  const textarea = copy.noteLabel && /** @type {HTMLTextAreaElement} */ (h('textarea', {
+    class: 'textarea', id: fieldId, maxlength: REASON_MAX, placeholder: copy.placeholder, rows: 3,
   }));
+  const reviewerText = request.reviewer ? ` em nome de ${request.reviewer}` : '';
   openModal({
-    title: `Recusar "${item.nome}"?`,
-    text: `${formatMoney(itemYearTotal(item))} no ano deixarão de compor o total aprovado.`,
-    body: h(
+    title: copy.title,
+    text: copy.text,
+    width: 480,
+    body: textarea ? h(
       'label',
-      { class: 'field', for: 'rejectReason' },
-      h('span', { class: 'field-label', text: 'Justificativa da recusa (opcional)' }),
+      { class: 'field', for: fieldId },
+      h('span', { class: 'field-label', text: copy.noteLabel }),
       textarea,
-      h('span', { class: 'field-hint', text: 'Fica visível para todos e registrada no histórico.' }),
-    ),
+      h('span', { class: 'field-hint', text: `Fica registrada no histórico${reviewerText} e visível para todos no detalhe do item.` }),
+    ) : undefined,
     onDismiss: () => resolve(null),
     actions: [
       { label: 'Cancelar', variant: 'btn-ghost', onClick: () => resolve(null) },
       {
-        label: 'Recusar item', variant: 'btn-danger', onClick: () => resolve(textarea.value.trim().slice(0, REASON_MAX)),
+        label: copy.confirmLabel,
+        variant: copy.variant,
+        submit: !textarea,
+        onClick: () => resolve(textarea ? textarea.value.trim().slice(0, REASON_MAX) : ''),
       },
     ],
   });
 });
 
-/**
- * Pergunta o nome de quem está avaliando (opcional, apenas para auditoria).
- * @param {string} current Nome atual.
- * @returns {Promise<?string>} Novo nome ou null se cancelado.
- */
-const askIdentity = (current) => new Promise((resolve) => {
-  const input = /** @type {HTMLInputElement} */ (h('input', {
-    class: 'input', id: 'identityName', maxlength: AUTHOR_MAX, autocomplete: 'name', value: current, placeholder: 'Seu nome',
-  }));
-  openModal({
-    title: 'Quem está avaliando?',
-    text: 'Seu nome acompanha aprovações, recusas e edições no histórico. Fica salvo apenas neste navegador.',
-    body: h('label', { class: 'field', for: 'identityName' }, h('span', { class: 'field-label', text: 'Nome' }), input),
-    onDismiss: () => resolve(null),
-    actions: [
-      { label: 'Cancelar', variant: 'btn-ghost', onClick: () => resolve(null) },
-      {
-        label: 'Salvar', variant: 'btn-primary', submit: true, onClick: () => resolve(input.value.trim().slice(0, AUTHOR_MAX)),
-      },
-    ],
-  });
-});
-
-export { askRejectReason, askIdentity };
+export default confirmDecision;

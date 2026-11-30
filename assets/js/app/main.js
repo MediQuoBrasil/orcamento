@@ -1,6 +1,7 @@
 /**
  * @fileoverview Página principal: orquestra estado, sincronização (stale-while-revalidate),
- * atualizações otimistas, renderização e ações de aprovação/edição.
+ * atualizações otimistas, renderização, identificação de quem acessa, decisões confirmadas,
+ * simulação de valor da hora e exportações (Excel e PDF).
  */
 
 import APP_SETTINGS from '../config.js';
@@ -11,15 +12,22 @@ import {
 import { callApi, isDemoMode } from '../core/api.js';
 import { resetDemoDb } from '../core/mock-backend.js';
 import {
-  summarize, sortedCategories, itemsOfCategory, snapshotSignature, sumItems, STATUS,
+  summarize, sortedCategories, itemsOfCategory, snapshotSignature, sumItems, normalizeSnapshot, STATUS,
 } from '../core/model.js';
-import { MONTHS_SHORT, MONTHS_LONG, formatMoney } from '../core/format.js';
+import { normalizeMonth } from '../core/calc.js';
+import {
+  MONTHS_SHORT, MONTHS_LONG, formatDateTime,
+} from '../core/format.js';
 import { renderStackedMonthly, renderLegend, renderRankedBars } from '../core/charts.js';
 import { renderKpis, renderInsights } from './kpis.js';
 import { renderTable } from './table.js';
 import { openCellEditor, closeCellEditor } from './cell-editor.js';
-import { askRejectReason, askIdentity } from './decision.js';
-import exportCsv from './export.js';
+import { openHourlySimulator, closeHourlySimulator } from './simulator.js';
+import confirmDecision from './decision.js';
+import { getReviewer, setReviewer, askReviewer } from './identity.js';
+import exportXlsx from './export-xlsx.js';
+import exportPagePdf from './export-pdf.js';
+import { fileNameFor } from './download.js';
 import createHorizontalScroller from './hscroll.js';
 
 /** @typedef {import('../core/types.js').BudgetSnapshot} BudgetSnapshot */
@@ -27,9 +35,7 @@ import createHorizontalScroller from './hscroll.js';
 /** @typedef {import('../core/types.js').DecisionStatus} DecisionStatus */
 
 const STORAGE = Object.freeze({
-  SNAPSHOT: 'orcamento-snapshot-cache-v1',
-  AUTHOR: 'orcamento-autor',
-  AUTHOR_ASKED: 'orcamento-autor-perguntado',
+  SNAPSHOT: 'orcamento-snapshot-cache-v2',
   VIEW: 'orcamento-view',
 });
 
@@ -59,6 +65,7 @@ const STATUS_FILTERS = Object.freeze([
  * @property {number} pendingWrites
  * @property {Map<string, number>} busy
  * @property {boolean} hasError
+ * @property {boolean} exporting
  */
 
 /** @type {PageState} */
@@ -70,21 +77,22 @@ const state = {
   chartScope: 'solicitado',
   collapsed: new Set(),
   expanded: new Set(),
-  autor: safeGet(STORAGE.AUTHOR) || '',
+  autor: getReviewer(),
   pendingWrites: 0,
   busy: new Map(),
   hasError: false,
+  exporting: false,
 };
 
 const dom = {
+  app: $('.app'),
   main: $('#main'),
   title: $('#budgetTitle'),
   subtitle: $('#budgetSubtitle'),
   brandMark: $('#brandMark'),
   sync: $('#syncStatus'),
-  btnIdentity: $('#btnIdentity'),
-  btnExport: $('#btnExport'),
-  btnPrint: $('#btnPrint'),
+  btnExcel: /** @type {HTMLButtonElement} */ ($('#btnExcel')),
+  btnPdf: /** @type {HTMLButtonElement} */ ($('#btnPdf')),
   themeToggle: /** @type {HTMLButtonElement} */ ($('#themeToggle')),
   demoBanner: $('#demoBanner'),
   kpis: $('#kpis'),
@@ -103,6 +111,7 @@ const dom = {
   footWrap: $('#footWrap'),
   footTable: /** @type {HTMLTableElement} */ ($('#footTable')),
   topbar: $('.topbar'),
+  identityNote: $('#identityNote'),
 };
 
 /** Rolagem horizontal: barra fixa + cabeçalho e total fixos, alinhados à tabela. */
@@ -173,10 +182,11 @@ const itemsInScope = (items) => {
 };
 
 /**
- * Gráficos (mensal empilhado + participação por categoria).
+ * Gráficos (mensal empilhado + participação por categoria) nos contêineres indicados.
+ * @param {{monthly: HTMLElement, title: HTMLElement, legend: HTMLElement, categories: HTMLElement}} targets Contêineres.
  * @returns {void}
  */
-const renderCharts = () => {
+const renderChartsInto = (targets) => {
   const { snapshot } = state;
   const categories = sortedCategories(snapshot);
   const series = categories.map((category) => ({
@@ -186,16 +196,24 @@ const renderCharts = () => {
     values: sumItems(itemsInScope(itemsOfCategory(snapshot, category.id))).months,
   }));
   const scopeLabel = CHART_SCOPES.find((scope) => scope.id === state.chartScope).label.toLowerCase();
-  dom.chartMonthlyTitle.textContent = `Custo por mês e categoria · ${scopeLabel}`;
-  renderStackedMonthly(dom.chartMonthly, { labels: [...MONTHS_SHORT], series, tooltipLabels: [...MONTHS_LONG] });
-  renderLegend(dom.chartLegend, categories.length > 1 ? series : []);
-  renderRankedBars(dom.chartCategories, categories.map((category) => {
+  targets.title.textContent = `Custo por mês e categoria · ${scopeLabel}`;
+  renderStackedMonthly(targets.monthly, { labels: [...MONTHS_SHORT], series, tooltipLabels: [...MONTHS_LONG] });
+  renderLegend(targets.legend, categories.length > 1 ? series : []);
+  renderRankedBars(targets.categories, categories.map((category) => {
     const items = itemsInScope(itemsOfCategory(snapshot, category.id));
     return {
       name: category.nome, cor: category.cor, value: sumItems(items).year, count: items.length,
     };
   }));
 };
+
+/**
+ * Gráficos da página.
+ * @returns {void}
+ */
+const renderCharts = () => renderChartsInto({
+  monthly: dom.chartMonthly, title: dom.chartMonthlyTitle, legend: dom.chartLegend, categories: dom.chartCategories,
+});
 
 /**
  * Atualiza contadores e estados da toolbar.
@@ -223,6 +241,7 @@ const updateToolbar = (counts) => {
  */
 const renderTableOnly = () => {
   closeCellEditor();
+  closeHourlySimulator();
   const counts = renderTable(dom.table, {
     snapshot: state.snapshot,
     filters: state.filters,
@@ -268,10 +287,11 @@ const flashCells = (itemId, indexes) => {
 
 /**
  * Aceita um snapshot (do servidor ou do cache local) e re-renderiza.
- * @param {BudgetSnapshot} snapshot Snapshot.
+ * @param {*} raw Snapshot recebido.
  * @returns {boolean} true se o conteúdo mudou.
  */
-const acceptSnapshot = (snapshot) => {
+const acceptSnapshot = (raw) => {
+  const snapshot = normalizeSnapshot(raw);
   const signature = snapshotSignature(snapshot);
   const changed = signature !== state.signature;
   state.snapshot = snapshot;
@@ -307,10 +327,10 @@ const reloadFromServer = async () => {
  * @returns {Promise<void>} Promessa.
  */
 const refreshInBackground = async () => {
-  if (!state.snapshot || state.pendingWrites > 0 || hasOpenLayer() || document.hidden) return;
+  if (!state.snapshot || state.pendingWrites > 0 || state.exporting || hasOpenLayer() || document.hidden) return;
   try {
     const snapshot = await fetchSnapshot();
-    if (state.pendingWrites > 0 || hasOpenLayer()) return;
+    if (state.pendingWrites > 0 || state.exporting || hasOpenLayer()) return;
     const changed = acceptSnapshot(snapshot);
     if (state.hasError) {
       state.hasError = false;
@@ -362,6 +382,48 @@ const write = async (action, payload, { itemIds = [], successMessage, undo } = {
   return ok;
 };
 
+// ─── Identificação ────────────────────────────────────────────
+
+/**
+ * Linha "Acessando como …" no rodapé (com opção de trocar).
+ * @returns {void}
+ */
+const renderIdentity = () => {
+  clear(dom.identityNote);
+  if (!state.autor) return;
+  dom.identityNote.append(
+    icon('user', 13),
+    'Acessando como ',
+    h('strong', { text: state.autor }),
+    ' · ',
+    h('button', {
+      type: 'button',
+      class: 'link-btn identity-switch',
+      text: 'Trocar',
+      onClick: async () => {
+        const name = await askReviewer({ current: state.autor });
+        if (!name) return;
+        state.autor = name;
+        setReviewer(name);
+        renderIdentity();
+      },
+    }),
+  );
+};
+
+/**
+ * Garante que há um nome para o histórico (pergunta uma única vez; a escolha fica salva).
+ * @returns {Promise<void>} Promessa.
+ */
+const ensureIdentity = async () => {
+  if (state.autor) return;
+  const name = await askReviewer({ required: true });
+  if (!name) return;
+  state.autor = name;
+  setReviewer(name);
+  renderIdentity();
+};
+
 // ─── Ações ────────────────────────────────────────────────────
 
 /**
@@ -380,38 +442,23 @@ const optimisticItems = (ids, mutate) => {
 };
 
 /**
- * Pede o nome do avaliador na primeira decisão (uma única vez).
- * @returns {Promise<void>} Promessa.
- */
-const ensureIdentity = async () => {
-  if (state.autor || safeGet(STORAGE.AUTHOR_ASKED)) return;
-  safeSet(STORAGE.AUTHOR_ASKED, '1');
-  const name = await askIdentity('');
-  if (name) {
-    state.autor = name;
-    safeSet(STORAGE.AUTHOR, name);
-    renderIdentityButton(); // eslint-disable-line no-use-before-define
-  }
-};
-
-/**
- * Aplica uma decisão (com motivo opcional) a vários itens.
+ * Aplica uma decisão (com justificativa opcional) a vários itens e grava no servidor.
  * @param {BudgetItem[]} items Itens.
  * @param {DecisionStatus} status Novo status.
- * @param {string} motivo Motivo (recusa).
+ * @param {string} motivo Justificativa (aprovação/recusa).
  * @param {{silent?: boolean}} [options] Sem toast de sucesso (ex.: desfazer).
  * @returns {Promise<void>} Promessa.
  */
 const applyDecision = async (items, status, motivo = '', { silent = false } = {}) => {
   const ids = items.map((item) => item.id);
-  const previous = items.map((item) => ({ id: item.id, status: item.status, motivo: item.motivoRecusa }));
+  const previous = items.map((item) => ({ id: item.id, status: item.status, motivo: item.motivoDecisao }));
   const stamp = new Date().toISOString();
   optimisticItems(ids, (item) => (status === STATUS.PENDING
     ? {
-      ...item, status, motivoRecusa: '', decididoPor: '', decididoEm: '',
+      ...item, status, motivoDecisao: '', decididoPor: '', decididoEm: '',
     }
     : {
-      ...item, status, motivoRecusa: status === STATUS.REJECTED ? motivo : '', decididoPor: state.autor, decididoEm: stamp,
+      ...item, status, motivoDecisao: motivo, decididoPor: state.autor, decididoEm: stamp,
     }));
 
   const label = items.length === 1 ? `"${items[0].nome}"` : `${items.length} itens`;
@@ -442,6 +489,16 @@ const applyDecision = async (items, status, motivo = '', { silent = false } = {}
   });
 };
 
+/** Handlers que não fazem nada (tabela renderizada no PDF, sem interação). */
+const NOOP_HANDLERS = Object.freeze({
+  onToggleCategory: () => {},
+  onToggleDetail: () => {},
+  onEditCell: () => {},
+  onDecide: () => {},
+  onApproveCategory: () => {},
+  onSimulate: () => {},
+});
+
 /** @type {import('./table.js').TableHandlers} */
 const tableHandlers = {
   onToggleCategory: (id) => {
@@ -459,15 +516,11 @@ const tableHandlers = {
       onSave: (patches) => {
         optimisticItems([item.id], (current) => {
           const meses = current.meses.map((month) => ({ ...month }));
-          patches.forEach((patch) => {
-            meses[patch.index] = current.tipo === 'headcount'
-              ? { hc: patch.hc, unitario: patch.unitario, valor: Math.round(patch.hc * patch.unitario * 100) / 100 }
-              : { valor: patch.valor, hc: null, unitario: null };
-          });
+          patches.forEach((patch) => { meses[patch.index] = normalizeMonth(patch, current.tipo, current.calculo); });
           const reopened = current.status !== STATUS.PENDING;
           return reopened
             ? {
-              ...current, meses, status: STATUS.PENDING, motivoRecusa: '', decididoPor: '', decididoEm: '',
+              ...current, meses, status: STATUS.PENDING, motivoDecisao: '', decididoPor: '', decididoEm: '',
             }
             : { ...current, meses };
         });
@@ -482,37 +535,92 @@ const tableHandlers = {
   },
   onDecide: async (item, status) => {
     await ensureIdentity();
-    if (status === STATUS.REJECTED) {
-      const motivo = await askRejectReason(item);
-      if (motivo === null) return;
-      applyDecision([item], status, motivo);
-      return;
-    }
-    applyDecision([item], status);
+    const motivo = await confirmDecision({ items: [item], status, reviewer: state.autor });
+    if (motivo === null) return;
+    applyDecision([item], status, motivo);
   },
   onApproveCategory: async (category, pendingItems) => {
-    const total = pendingItems.reduce((sum, item) => sum + item.meses.reduce((acc, month) => acc + month.valor, 0), 0);
-    const confirmed = await confirmDialog({
-      title: `Aprovar ${pendingItems.length} ${pendingItems.length === 1 ? 'item' : 'itens'} de "${category.nome}"?`,
-      text: `Todos os itens em análise desta categoria serão aprovados (${formatMoney(total)} no ano).`,
-      confirmLabel: 'Aprovar todos',
-    });
-    if (!confirmed) return;
     await ensureIdentity();
-    applyDecision(pendingItems, STATUS.APPROVED);
+    const motivo = await confirmDecision({
+      items: pendingItems, status: STATUS.APPROVED, reviewer: state.autor, scope: category.nome,
+    });
+    if (motivo === null) return;
+    applyDecision(pendingItems, STATUS.APPROVED, motivo);
   },
+  onSimulate: (anchor, item) => openHourlySimulator(anchor, item),
+};
+
+// ─── Exportações ──────────────────────────────────────────────
+
+/**
+ * Prepara o clone da página para o PDF: tabela completa (12 meses, categorias abertas, sem filtros),
+ * total do orçamento dentro da tabela, largura ajustada à tabela e gráficos redesenhados nessa largura.
+ * @param {HTMLElement} clone Clone da `.app`, já no DOM.
+ * @returns {void}
+ */
+const prepareExportClone = (clone) => {
+  const table = /** @type {HTMLTableElement} */ (clone.querySelector('#budgetTable'));
+  const headTable = /** @type {HTMLTableElement} */ (clone.querySelector('#headTable'));
+  const footTable = /** @type {HTMLTableElement} */ (clone.querySelector('#footTable'));
+  renderTable(table, {
+    snapshot: state.snapshot,
+    filters: { query: '', status: 'todos' },
+    view: 'meses',
+    collapsed: new Set(),
+    expanded: state.expanded,
+    canEdit: false,
+    busyIds: new Set(),
+  }, NOOP_HANDLERS, { headTable, footTable });
+  const totalRow = footTable.querySelector('tr');
+  if (totalRow && table.tFoot) table.tFoot.appendChild(totalRow);
+
+  // Largura natural da tabela (colunas no mínimo) → largura da página exportada.
+  clone.style.setProperty('width', '4000px');
+  table.style.setProperty('width', 'auto');
+  const card = /** @type {HTMLElement} */ (table.closest('.table-card'));
+  const chrome = clone.getBoundingClientRect().width - card.getBoundingClientRect().width;
+  const natural = Math.ceil(table.getBoundingClientRect().width);
+  table.style.removeProperty('width');
+  clone.style.setProperty('width', `${Math.max(natural + chrome + 2, 1280)}px`);
+
+  const meta = clone.querySelector('.export-meta');
+  if (meta) meta.textContent = `Gerado em ${formatDateTime(new Date().toISOString())}${state.autor ? ` por ${state.autor}` : ''}`;
+
+  renderChartsInto({
+    monthly: /** @type {HTMLElement} */ (clone.querySelector('#chartMonthly')),
+    title: /** @type {HTMLElement} */ (clone.querySelector('#chartMonthlyTitle')),
+    legend: /** @type {HTMLElement} */ (clone.querySelector('#chartLegend')),
+    categories: /** @type {HTMLElement} */ (clone.querySelector('#chartCategories')),
+  });
+};
+
+/**
+ * Executa uma exportação com estado de carregamento no botão e mensagens de erro seguras.
+ * @param {HTMLButtonElement} button Botão.
+ * @param {string} label Nome do formato (mensagens).
+ * @param {function(): Promise<void>} task Exportação.
+ * @returns {Promise<void>} Promessa.
+ */
+const runExport = async (button, label, task) => {
+  if (!state.snapshot || state.exporting) return;
+  state.exporting = true;
+  button.disabled = true;
+  button.setAttribute('aria-busy', 'true');
+  showToast(`Gerando ${label}…`);
+  try {
+    await task();
+    showToast(`${label} gerado.`, 'success');
+  } catch (error) {
+    console.error('[export]', label, error);
+    showToast(`Não foi possível gerar o ${label}. Tente novamente.`, 'error');
+  } finally {
+    state.exporting = false;
+    button.disabled = false;
+    button.removeAttribute('aria-busy');
+  }
 };
 
 // ─── Toolbar, cabeçalho e eventos ─────────────────────────────
-
-/**
- * Botão de identificação no topo.
- * @returns {void}
- */
-const renderIdentityButton = () => {
-  clear(dom.btnIdentity).append(icon('user'), h('span', { class: 'btn-label', text: state.autor ? state.autor : 'Identificar-se' }));
-  dom.btnIdentity.title = state.autor ? 'Alterar nome do avaliador' : 'Informe seu nome para o histórico';
-};
 
 /**
  * Monta a toolbar da tabela (uma vez).
@@ -663,31 +771,19 @@ const renderDemoBanner = () => {
  */
 const bindGlobalEvents = () => {
   dom.brandMark.appendChild(icon('wallet', 18));
-  dom.btnExport.append(icon('download'), h('span', { class: 'btn-label', text: 'CSV' }));
-  dom.btnExport.title = 'Exportar orçamento em CSV';
-  dom.btnPrint.append(icon('printer'), h('span', { class: 'btn-label', text: 'Imprimir' }));
-  dom.btnPrint.title = 'Imprimir / salvar em PDF';
-  renderIdentityButton();
+  dom.btnExcel.append(icon('fileSheet'), h('span', { class: 'btn-label', text: 'Excel' }));
+  dom.btnExcel.title = 'Baixar o orçamento em Excel (.xlsx)';
+  dom.btnPdf.append(icon('fileText'), h('span', { class: 'btn-label', text: 'PDF' }));
+  dom.btnPdf.title = 'Baixar a página inteira em PDF (página única, sem quebras)';
 
-  dom.btnExport.addEventListener('click', () => {
-    if (!state.snapshot) return;
-    exportCsv(state.snapshot);
-    showToast('CSV gerado.', 'success');
-  });
-  dom.btnPrint.addEventListener('click', () => {
-    state.view = 'meses';
-    state.collapsed.clear();
-    renderTableOnly();
-    window.print();
-  });
-  dom.btnIdentity.addEventListener('click', async () => {
-    const name = await askIdentity(state.autor);
-    if (name === null) return;
-    state.autor = name;
-    safeSet(STORAGE.AUTHOR, name);
-    safeSet(STORAGE.AUTHOR_ASKED, '1');
-    renderIdentityButton();
-  });
+  dom.btnExcel.addEventListener('click', () => runExport(dom.btnExcel, 'Excel', () => exportXlsx(state.snapshot, { reviewer: state.autor })));
+  dom.btnPdf.addEventListener('click', () => runExport(dom.btnPdf, 'PDF', () => exportPagePdf({
+    source: dom.app,
+    prepare: prepareExportClone,
+    fileName: fileNameFor(state.snapshot.config.titulo, 'pdf'),
+    title: state.snapshot.config.titulo,
+    author: state.autor,
+  })));
 
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshInBackground(); });
   document.addEventListener('themechange', () => { if (state.snapshot) renderCharts(); });
@@ -705,7 +801,8 @@ const bindGlobalEvents = () => {
 };
 
 /**
- * Inicialização: cache local → render imediato → revalida no servidor.
+ * Inicialização: pergunta quem acessa (primeiro acesso) e, em paralelo, cache local → render
+ * imediato → revalida no servidor.
  * @returns {Promise<void>} Promessa.
  */
 const init = async () => {
@@ -714,7 +811,9 @@ const init = async () => {
   buildToolbar();
   buildChartScope();
   renderDemoBanner();
+  renderIdentity();
   updateSync();
+  ensureIdentity();
 
   const cached = safeGet(STORAGE.SNAPSHOT);
   if (cached) {

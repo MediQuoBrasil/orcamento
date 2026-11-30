@@ -3,14 +3,11 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' https://script.google.com https://script.googleusercontent.com; base-uri 'self'; form-action 'none'; object-src 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self' https://script.google.com https://script.googleusercontent.com; base-uri 'self'; form-action 'none'; object-src 'none'">
   <meta name="referrer" content="strict-origin-when-cross-origin">
   <meta name="robots" content="noindex, nofollow">
   <title>Orçamento</title>
   <link rel="icon" href="data:,">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Outfit:wght@500;600;700;800&family=Nunito+Sans:wght@400;600;700&display=swap">
   <link rel="stylesheet" href="assets/css/base.css">
   <link rel="stylesheet" href="assets/css/app.css">
 </head>
@@ -24,14 +21,14 @@
         <div>
           <h1 class="brand-title" id="budgetTitle">Orçamento</h1>
           <div class="brand-sub" id="budgetSubtitle">Carregando…</div>
+          <div class="export-meta" aria-hidden="true"></div>
         </div>
       </div>
       <div class="topbar-spacer"></div>
       <div class="topbar-actions">
         <span class="sync" id="syncStatus" role="status" aria-live="polite"></span>
-        <button type="button" class="btn btn-secondary btn-sm" id="btnIdentity"></button>
-        <button type="button" class="btn btn-secondary btn-sm" id="btnExport"></button>
-        <button type="button" class="btn btn-secondary btn-sm" id="btnPrint"></button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btnExcel"></button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btnPdf"></button>
         <button type="button" class="btn btn-secondary btn-icon" id="themeToggle"></button>
       </div>
     </header>
@@ -86,7 +83,8 @@
     </main>
 
     <footer class="footer">
-      Valores aprovados/recusados ficam registrados no histórico com data e autor.
+      <span class="identity-note" id="identityNote"></span>
+      <span>Valores aprovados/recusados ficam registrados no histórico com data e autor.</span>
     </footer>
   </div>
 

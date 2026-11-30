@@ -4,11 +4,14 @@
 
 import { h, clear, icon } from '../core/dom.js';
 import {
-  MONTHS_SHORT, MONTHS_LONG, formatDecimal, formatQuantity, formatPercent, formatDateTime,
+  MONTHS_SHORT, MONTHS_LONG, formatDecimal, formatPercent, formatDateTime,
 } from '../core/format.js';
 import {
   itemMonthValues, itemYearTotal, sumItems, summarize, sortedCategories, itemsOfCategory, STATUS,
 } from '../core/model.js';
+import {
+  ITEM_TYPES, TYPE_META, monthBreakdown, monthFormula, calcSummary,
+} from '../core/calc.js';
 import { sparkBars } from '../core/charts.js';
 
 /** @typedef {import('../core/types.js').BudgetSnapshot} BudgetSnapshot */
@@ -33,6 +36,7 @@ import { sparkBars } from '../core/charts.js';
  * @property {function(HTMLElement, BudgetItem, number): void} onEditCell
  * @property {function(BudgetItem, import('../core/types.js').DecisionStatus): void} onDecide
  * @property {function(Category, BudgetItem[]): void} onApproveCategory
+ * @property {function(HTMLElement, BudgetItem): void} onSimulate Simulador de valor da hora.
  */
 
 const STATUS_META = Object.freeze({
@@ -179,7 +183,36 @@ const renderCategoryRow = (category, allItems, grandTotal, state, handlers) => {
 };
 
 /**
- * Célula mensal de item (fixo ou headcount).
+ * Indica se há algo editável por mês na página principal (progressão sem progressões só tem a base,
+ * que é definida no /admin/).
+ * @param {BudgetItem} item Item.
+ * @returns {boolean} true se editável.
+ */
+const hasMonthlyInputs = (item) => item.tipo !== ITEM_TYPES.PROGRESSION || item.calculo.progressoes.length > 0;
+
+/**
+ * Chip do tipo de cálculo ao lado do nome (nenhum para valor fixo).
+ * @param {BudgetItem} item Item.
+ * @returns {?HTMLElement} Chip.
+ */
+const typeChip = (item) => {
+  const meta = TYPE_META[item.tipo];
+  return meta.chip ? h('span', { class: ['chip-hc', `chip-${item.tipo}`], title: meta.formula, text: meta.chip }) : null;
+};
+
+/**
+ * Sub-linha da célula: destaca a quantidade (ex.: "80 h × 35,00", "base + 6 × 4,70").
+ * @param {string} text Texto completo.
+ * @returns {HTMLElement} Elemento.
+ */
+const breakdownLine = (text) => {
+  const match = /^(base \+ )?([\d.,]+)(.*)$/.exec(text);
+  if (!match) return h('span', { class: 'cell-hc', text });
+  return h('span', { class: 'cell-hc' }, match[1] || '', h('b', { text: match[2] }), match[3]);
+};
+
+/**
+ * Célula mensal de item (o detalhe do cálculo aparece na sub-linha e no tooltip).
  * @param {BudgetItem} item Item.
  * @param {number} index Mês.
  * @param {number} value Valor do mês.
@@ -188,17 +221,18 @@ const renderCategoryRow = (category, allItems, grandTotal, state, handlers) => {
  * @returns {HTMLTableCellElement} Célula.
  */
 const renderMonthCell = (item, index, value, state, handlers) => {
-  const month = item.meses[index];
-  const isHeadcount = item.tipo === 'headcount';
-  const editable = state.canEdit && !state.busyIds.has(item.id);
+  const breakdown = monthBreakdown(item, index);
+  const isFixed = breakdown === null;
+  const editable = state.canEdit && !state.busyIds.has(item.id) && hasMonthlyInputs(item);
   const cell = h(
     'td',
     {
-      class: ['col-month', value === 0 && !isHeadcount && 'cell-zero', editable && 'is-editable'],
+      class: ['col-month', value === 0 && isFixed && 'cell-zero', editable && 'is-editable'],
       dataset: { item: item.id, month: index },
+      title: monthFormula(item, index),
     },
-    value === 0 && !isHeadcount ? '—' : formatDecimal(value),
-    isHeadcount && h('span', { class: 'cell-hc' }, h('b', { text: formatQuantity(month.hc) }), ` × ${formatDecimal(month.unitario)}`),
+    value === 0 && isFixed ? '—' : formatDecimal(value),
+    !isFixed && breakdownLine(breakdown),
   );
   if (editable) {
     cell.tabIndex = 0;
@@ -272,9 +306,12 @@ const renderDecisionCell = (item, state, handlers) => {
 const renderItemRow = (item, category, grandTotal, state, handlers) => {
   const values = itemMonthValues(item);
   const total = itemYearTotal(item);
-  const hasDetail = Boolean(item.justificativa.trim() || item.motivoRecusa.trim());
+  const hasDetail = Boolean(item.justificativa.trim() || item.motivoDecisao.trim());
   const isOpen = state.expanded.has(item.id);
   const detailId = `detail-${item.id}`;
+  let detailTitle = 'Sem justificativa';
+  if (hasDetail) detailTitle = 'Ver justificativa';
+  else if (item.tipo !== ITEM_TYPES.FIXED) detailTitle = 'Ver detalhes do cálculo';
 
   const monthCells = state.view === 'meses'
     ? values.map((value, index) => renderMonthCell(item, index, value, state, handlers))
@@ -296,16 +333,24 @@ const renderItemRow = (item, category, grandTotal, state, handlers) => {
         h(
           'div',
           { class: 'item-text' },
-          h('div', { class: 'item-name' }, item.nome, item.tipo === 'headcount' && h('span', { class: 'chip-hc', title: 'Headcount × valor unitário', text: 'HC' })),
+          h('div', { class: 'item-name' }, item.nome, typeChip(item)),
           item.detalhe && h('div', { class: 'item-detail', text: item.detalhe }),
         ),
+        item.tipo === ITEM_TYPES.HOURLY && h('button', {
+          type: 'button',
+          class: ['icon-btn', 'sim-btn'],
+          title: 'Simular outro valor da hora (não altera o orçamento)',
+          'aria-label': `Simular valor da hora de ${item.nome}`,
+          'aria-haspopup': 'dialog',
+          onClick: (event) => handlers.onSimulate(/** @type {HTMLElement} */ (event.currentTarget), item),
+        }, icon('sliders')),
         h('button', {
           type: 'button',
           class: ['icon-btn', 'just-btn', hasDetail && 'has-content'],
           'aria-expanded': String(isOpen),
           'aria-controls': detailId,
-          title: hasDetail ? 'Ver justificativa' : 'Sem justificativa',
-          'aria-label': `Justificativa de ${item.nome}`,
+          title: detailTitle,
+          'aria-label': `Detalhes de ${item.nome}`,
           onClick: () => handlers.onToggleDetail(item.id),
         }, icon('message')),
       ),
@@ -327,6 +372,14 @@ const renderDetailRow = (item, colspan) => {
   const decisionText = decided
     ? `${STATUS_META[item.status].label}${item.decididoPor ? ` por ${item.decididoPor}` : ''}${item.decididoEm ? ` em ${formatDateTime(item.decididoEm)}` : ''}.`
     : 'Aguardando decisão.';
+  const note = item.motivoDecisao.trim();
+  const calcLines = calcSummary(item);
+  let reason = null;
+  if (item.status === STATUS.REJECTED) {
+    reason = h('div', { class: 'detail-reason' }, h('p', { text: note || 'Recusado sem justificativa.' }));
+  } else if (item.status === STATUS.APPROVED && note) {
+    reason = h('div', { class: 'detail-reason is-good' }, h('p', { text: note }));
+  }
   return h(
     'tr',
     { class: 'row-detail', id: `detail-${item.id}` },
@@ -335,7 +388,7 @@ const renderDetailRow = (item, colspan) => {
       { colspan },
       h(
         'div',
-        { class: 'detail-wrap' },
+        { class: ['detail-wrap', calcLines.length > 0 && 'has-calc'] },
         h(
           'div',
           { class: 'detail-block' },
@@ -344,16 +397,18 @@ const renderDetailRow = (item, colspan) => {
             ? h('p', { text: item.justificativa })
             : h('p', { class: 'empty', text: 'Nenhuma justificativa cadastrada para este item.' }),
         ),
+        calcLines.length > 0 && h(
+          'div',
+          { class: 'detail-block' },
+          h('h4', { text: 'Como o custo é calculado' }),
+          h('ul', { class: 'calc-lines' }, calcLines.map((line, index) => h('li', { class: index === 0 && 'calc-formula', text: line }))),
+        ),
         h(
           'div',
           { class: 'detail-block' },
           h('h4', { text: 'Decisão' }),
           h('p', { text: decisionText }),
-          item.status === STATUS.REJECTED && h(
-            'div',
-            { class: 'detail-reason' },
-            h('p', { text: item.motivoRecusa.trim() || 'Recusado sem justificativa.' }),
-          ),
+          reason,
         ),
       ),
     ),

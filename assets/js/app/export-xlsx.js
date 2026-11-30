@@ -1,0 +1,400 @@
+/**
+ * @fileoverview Exportação para Excel (.xlsx) com ExcelJS, carregado sob demanda.
+ * - Aba "Orçamento": categorias com subtotais (fórmulas SUM), itens, status/decisão e totais por
+ *   status (SUMIFS). Editar um valor no Excel atualiza os totais.
+ * - Aba "Memória de cálculo": quantidades, valores unitários e fórmulas dos itens calculados
+ *   (headcount, valor/hora × horas e base + progressão).
+ * Toda fórmula é gravada com o resultado já calculado, para abrir certo em qualquer leitor.
+ * Textos entram como células de texto (nunca como fórmula): sem risco de injeção de fórmula.
+ */
+
+import { MONTHS_SHORT, formatDateTime, roundMoney } from '../core/format.js';
+import {
+  itemMonthValues, itemYearTotal, sumItems, summarize, sortedCategories, itemsOfCategory, STATUS,
+} from '../core/model.js';
+import {
+  ITEM_TYPES, TYPE_META, isUnitPriced, unitCost, monthCost,
+} from '../core/calc.js';
+import { loadVendorScript } from './vendor-loader.js';
+import { downloadBlob, fileNameFor } from './download.js';
+
+/** @typedef {import('../core/types.js').BudgetSnapshot} BudgetSnapshot */
+/** @typedef {import('../core/types.js').BudgetItem} BudgetItem */
+/** @typedef {import('../core/types.js').Category} Category */
+/** @typedef {import('../core/types.js').ProgressionCalc} ProgressionCalc */
+/** @typedef {import('../core/types.js').HourlyCalc} HourlyCalc */
+
+const STATUS_LABEL = Object.freeze({ aprovado: 'Aprovado', pendente: 'Em análise', recusado: 'Recusado' });
+const STATUS_COLOR = Object.freeze({ aprovado: 'FF0A7D1E', pendente: 'FF9A6700', recusado: 'FFB3261E' });
+/** Paleta categórica do tema claro (slots 1–8), boa para impressão. */
+const CATEGORY_HEX = Object.freeze(['257DE0', 'F47230', '00B894', 'F2A600', 'EE7FAC', '008A17', '6A4CE2', 'EC4647']);
+const BRAND = 'FF491E9C';
+const MUTED = 'FF6E5F8A';
+const MONEY = '#,##0.00;-#,##0.00;"–"';
+const BORDER = { style: 'thin', color: { argb: 'FFDDD5EC' } };
+
+/** Colunas da aba "Orçamento" (1-based): E = ano, F–Q = meses. */
+const COL = Object.freeze({
+  CATEGORY: 1, ITEM: 2, DETAIL: 3, TYPE: 4, YEAR: 5, FIRST_MONTH: 6, STATUS: 18, DECIDED_BY: 19, DECIDED_AT: 20, NOTE: 21, JUSTIFICATION: 22,
+});
+const HEADER_ROW = 4;
+
+/**
+ * Letra da coluna (1 → A, 27 → AA).
+ * @param {number} index Coluna 1-based.
+ * @returns {string} Letra.
+ */
+const colLetter = (index) => {
+  let n = index;
+  let letters = '';
+  while (n > 0) {
+    const rest = (n - 1) % 26;
+    letters = String.fromCharCode(65 + rest) + letters;
+    n = Math.floor((n - 1) / 26);
+  }
+  return letters;
+};
+
+/**
+ * Cor da categoria misturada com branco (ARGB).
+ * @param {number} slot Slot 1–8.
+ * @param {number} amount Proporção da cor (0–1).
+ * @returns {string} ARGB.
+ */
+const categoryTint = (slot, amount) => {
+  const hex = CATEGORY_HEX[(Math.max(1, Math.min(8, slot)) - 1)];
+  const channels = [0, 2, 4].map((offset) => Number.parseInt(hex.slice(offset, offset + 2), 16));
+  const mixed = channels.map((value) => Math.round(value * amount + 255 * (1 - amount)));
+  return `FF${mixed.map((value) => value.toString(16).padStart(2, '0')).join('').toUpperCase()}`;
+};
+
+/**
+ * Preenchimento sólido.
+ * @param {string} argb Cor.
+ * @returns {Object} Fill do ExcelJS.
+ */
+const solid = (argb) => ({ type: 'pattern', pattern: 'solid', fgColor: { argb } });
+
+/**
+ * Fórmula com resultado em cache.
+ * @param {string} expression Fórmula (sintaxe em inglês, sem "=").
+ * @param {number} result Resultado calculado.
+ * @returns {{formula: string, result: number}} Valor de célula.
+ */
+const formula = (expression, result) => ({ formula: expression, result: roundMoney(result) });
+
+/**
+ * Cabeçalho de tabela (linha estilizada).
+ * @param {*} worksheet Aba.
+ * @param {number} rowNumber Linha.
+ * @param {string[]} labels Títulos.
+ * @returns {void}
+ */
+const writeHeader = (worksheet, rowNumber, labels) => {
+  const row = worksheet.getRow(rowNumber);
+  row.values = labels;
+  row.height = 22;
+  row.eachCell((cell) => {
+    cell.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    cell.fill = solid(BRAND);
+    cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+  });
+};
+
+/**
+ * Título e subtítulo da aba.
+ * @param {*} worksheet Aba.
+ * @param {string} title Título.
+ * @param {string} subtitle Subtítulo.
+ * @returns {void}
+ */
+const writeTitle = (worksheet, title, subtitle) => {
+  const titleCell = worksheet.getCell('A1');
+  titleCell.value = title;
+  titleCell.font = { bold: true, size: 16, color: { argb: BRAND } };
+  const subCell = worksheet.getCell('A2');
+  subCell.value = subtitle;
+  subCell.font = { size: 10, color: { argb: MUTED } };
+};
+
+/**
+ * Aba principal.
+ * @param {*} workbook Workbook.
+ * @param {BudgetSnapshot} snapshot Snapshot.
+ * @param {string} subtitle Linha de contexto (exportado em/por).
+ * @returns {void}
+ */
+const buildBudgetSheet = (workbook, snapshot, subtitle) => {
+  const ws = workbook.addWorksheet('Orçamento', {
+    views: [{ state: 'frozen', xSplit: 2, ySplit: HEADER_ROW }],
+    properties: { defaultRowHeight: 18 },
+  });
+  ws.columns = [24, 30, 30, 20, 16, ...MONTHS_SHORT.map(() => 13), 13, 16, 17, 40, 50].map((width) => ({ width }));
+  writeTitle(ws, snapshot.config.titulo, subtitle);
+  writeHeader(ws, HEADER_ROW, [
+    'Categoria', 'Item', 'Detalhe', 'Cálculo', `Ano ${snapshot.config.ano}`, ...MONTHS_SHORT,
+    'Status', 'Decidido por', 'Decidido em', 'Justificativa da decisão', 'Justificativa do item',
+  ]);
+
+  let rowNumber = HEADER_ROW + 1;
+  sortedCategories(snapshot).forEach((category) => {
+    const items = itemsOfCategory(snapshot, category.id);
+    const totals = sumItems(items);
+    const catRow = ws.getRow(rowNumber);
+    const first = rowNumber + 1;
+    const last = rowNumber + items.length;
+    catRow.getCell(COL.CATEGORY).value = category.nome;
+    catRow.getCell(COL.ITEM).value = `${items.length} ${items.length === 1 ? 'item' : 'itens'}`;
+    catRow.getCell(COL.DETAIL).value = category.descricao || '';
+    for (let col = COL.YEAR; col < COL.STATUS; col += 1) {
+      const letter = colLetter(col);
+      const result = col === COL.YEAR ? totals.year : totals.months[col - COL.FIRST_MONTH];
+      catRow.getCell(col).value = items.length > 0 ? formula(`SUM(${letter}${first}:${letter}${last})`, result) : 0;
+      catRow.getCell(col).numFmt = MONEY;
+    }
+    for (let col = 1; col <= COL.JUSTIFICATION; col += 1) {
+      const cell = catRow.getCell(col);
+      cell.font = { bold: true };
+      cell.fill = solid(categoryTint(category.cor, 0.18));
+      cell.border = { top: BORDER, bottom: BORDER };
+    }
+    catRow.getCell(COL.CATEGORY).border = { left: { style: 'thick', color: { argb: categoryTint(category.cor, 1) } }, top: BORDER, bottom: BORDER };
+    rowNumber += 1;
+
+    items.forEach((item) => {
+      const row = ws.getRow(rowNumber);
+      const rejected = item.status === STATUS.REJECTED;
+      row.getCell(COL.CATEGORY).value = category.nome;
+      row.getCell(COL.CATEGORY).font = { color: { argb: MUTED } };
+      row.getCell(COL.ITEM).value = item.nome;
+      row.getCell(COL.ITEM).font = { bold: true };
+      row.getCell(COL.DETAIL).value = item.detalhe;
+      row.getCell(COL.TYPE).value = TYPE_META[item.tipo].label;
+      row.getCell(COL.YEAR).value = formula(`SUM(F${rowNumber}:Q${rowNumber})`, itemYearTotal(item));
+      itemMonthValues(item).forEach((value, index) => { row.getCell(COL.FIRST_MONTH + index).value = value; });
+      for (let col = COL.YEAR; col < COL.STATUS; col += 1) {
+        const cell = row.getCell(col);
+        cell.numFmt = MONEY;
+        if (rejected) cell.font = { strike: true, color: { argb: MUTED } };
+      }
+      row.getCell(COL.STATUS).value = STATUS_LABEL[item.status];
+      row.getCell(COL.STATUS).font = { bold: true, color: { argb: STATUS_COLOR[item.status] } };
+      row.getCell(COL.DECIDED_BY).value = item.decididoPor;
+      const decidedAt = item.decididoEm ? new Date(item.decididoEm) : null;
+      if (decidedAt && !Number.isNaN(decidedAt.getTime())) {
+        row.getCell(COL.DECIDED_AT).value = decidedAt;
+        row.getCell(COL.DECIDED_AT).numFmt = 'dd/mm/yyyy hh:mm';
+      }
+      row.getCell(COL.NOTE).value = item.motivoDecisao;
+      row.getCell(COL.JUSTIFICATION).value = item.justificativa;
+      row.eachCell({ includeEmpty: true }, (cell) => {
+        cell.alignment = { vertical: 'top', wrapText: cell.col === COL.NOTE || cell.col === COL.JUSTIFICATION || cell.col === COL.DETAIL };
+        cell.border = { bottom: BORDER };
+      });
+      rowNumber += 1;
+    });
+  });
+
+  const lastData = rowNumber - 1;
+  ws.autoFilter = { from: { row: HEADER_ROW, column: 1 }, to: { row: Math.max(lastData, HEADER_ROW), column: COL.JUSTIFICATION } };
+
+  // Totais por status (SUMIFS sobre a coluna Status) e total geral.
+  const summary = summarize(snapshot.itens);
+  rowNumber += 1;
+  const statusRows = [
+    [STATUS.APPROVED, summary.approved],
+    [STATUS.PENDING, summary.pending],
+    [STATUS.REJECTED, summary.rejected],
+  ].map(([status, totals]) => {
+    const row = ws.getRow(rowNumber);
+    row.getCell(COL.ITEM).value = STATUS_LABEL[status];
+    row.getCell(COL.ITEM).font = { bold: true, color: { argb: STATUS_COLOR[status] } };
+    for (let col = COL.YEAR; col < COL.STATUS; col += 1) {
+      const letter = colLetter(col);
+      const range = `${letter}$${HEADER_ROW + 1}:${letter}$${Math.max(lastData, HEADER_ROW + 1)}`;
+      const statusRange = `$R$${HEADER_ROW + 1}:$R$${Math.max(lastData, HEADER_ROW + 1)}`;
+      const result = col === COL.YEAR ? totals.year : totals.months[col - COL.FIRST_MONTH];
+      row.getCell(col).value = formula(`SUMIFS(${range},${statusRange},"${STATUS_LABEL[status]}")`, result);
+      row.getCell(col).numFmt = MONEY;
+    }
+    rowNumber += 1;
+    return row.number;
+  });
+  const totalRow = ws.getRow(rowNumber);
+  totalRow.getCell(COL.ITEM).value = 'Total do orçamento';
+  for (let col = COL.ITEM; col < COL.STATUS; col += 1) {
+    const cell = totalRow.getCell(col);
+    if (col >= COL.YEAR) {
+      const letter = colLetter(col);
+      const result = col === COL.YEAR ? summary.requested.year : summary.requested.months[col - COL.FIRST_MONTH];
+      cell.value = formula(`SUM(${letter}${statusRows[0]}:${letter}${statusRows[2]})`, result);
+      cell.numFmt = MONEY;
+    }
+    cell.font = { bold: true };
+    cell.fill = solid('FFECE5F7');
+    cell.border = { top: { style: 'medium', color: { argb: BRAND } } };
+  }
+};
+
+/**
+ * Linha da memória de cálculo.
+ * @param {*} ws Aba.
+ * @param {number} rowNumber Linha.
+ * @param {{label: string, unit?: ?number, values: Array<number|Object>, total?: ?Object, money?: boolean}} spec Conteúdo.
+ * @returns {void}
+ */
+const writeMemoRow = (ws, rowNumber, {
+  label, unit = null, values, total = null, money = true,
+}) => {
+  const row = ws.getRow(rowNumber);
+  row.getCell(2).value = label;
+  if (unit !== null) {
+    row.getCell(3).value = unit;
+    row.getCell(3).numFmt = MONEY;
+  }
+  if (total !== null) row.getCell(4).value = total;
+  values.forEach((value, index) => { row.getCell(5 + index).value = value; });
+  for (let col = 4; col <= 16; col += 1) row.getCell(col).numFmt = money ? MONEY : 'General';
+};
+
+/**
+ * Bloco de um item calculado na memória de cálculo.
+ * @param {*} ws Aba.
+ * @param {number} start Linha inicial.
+ * @param {Category} category Categoria.
+ * @param {BudgetItem} item Item.
+ * @returns {number} Próxima linha livre.
+ */
+const writeMemoItem = (ws, start, category, item) => {
+  let r = start;
+  const titleRow = ws.getRow(r);
+  titleRow.getCell(1).value = `${category.nome} · ${item.nome}`;
+  titleRow.getCell(2).value = TYPE_META[item.tipo].label;
+  for (let col = 1; col <= 16; col += 1) {
+    titleRow.getCell(col).font = { bold: true };
+    titleRow.getCell(col).fill = solid(categoryTint(category.cor, 0.14));
+  }
+  r += 1;
+  const months = MONTHS_SHORT.map((_, index) => colLetter(5 + index));
+  const sumOf = (rowNumber, result) => formula(`SUM(E${rowNumber}:P${rowNumber})`, result);
+  const costs = item.meses.map((month) => monthCost(month, item));
+
+  if (isUnitPriced(item.tipo)) {
+    const meta = TYPE_META[item.tipo];
+    const isHourly = item.tipo === ITEM_TYPES.HOURLY;
+    const qtyRow = r;
+    const hours = item.meses.reduce((sum, month) => sum + (month.hc || 0), 0);
+    writeMemoRow(ws, qtyRow, {
+      label: isHourly ? 'Horas simuladas' : meta.qtyLabel, values: item.meses.map((month) => month.hc), total: isHourly ? sumOf(qtyRow, hours) : null, money: false,
+    });
+    const unitRow = qtyRow + 1;
+    writeMemoRow(ws, unitRow, { label: `${meta.unitLabel} (R$)`, values: item.meses.map((month) => month.unitario) });
+    const costRow = unitRow + 1;
+    writeMemoRow(ws, costRow, {
+      label: 'Custo (R$)',
+      values: months.map((letter, index) => formula(`ROUND(${letter}${qtyRow}*${letter}${unitRow},2)`, costs[index])),
+      total: sumOf(costRow, costs.reduce((sum, value) => sum + value, 0)),
+    });
+    ws.getRow(costRow).font = { bold: true };
+    r = costRow + 1;
+    const { valorAtual } = isHourly ? /** @type {HourlyCalc} */ (item.calculo) : { valorAtual: null };
+    if (valorAtual !== null) {
+      const currentRow = r;
+      writeMemoRow(ws, currentRow, { label: 'Valor da hora atual (R$) · referência', values: item.meses.map(() => valorAtual) });
+      const currentCosts = item.meses.map((month) => unitCost(month.hc, valorAtual));
+      const currentCostRow = currentRow + 1;
+      writeMemoRow(ws, currentCostRow, {
+        label: 'Custo com o valor atual (R$)',
+        values: months.map((letter, index) => formula(`ROUND(${letter}${qtyRow}*${letter}${currentRow},2)`, currentCosts[index])),
+        total: sumOf(currentCostRow, currentCosts.reduce((sum, value) => sum + value, 0)),
+      });
+      const impactRow = currentCostRow + 1;
+      const impacts = costs.map((value, index) => roundMoney(value - currentCosts[index]));
+      writeMemoRow(ws, impactRow, {
+        label: 'Impacto do valor orçado vs. atual (R$)',
+        values: months.map((letter, index) => formula(`${letter}${costRow}-${letter}${currentCostRow}`, impacts[index])),
+        total: sumOf(impactRow, impacts.reduce((sum, value) => sum + value, 0)),
+      });
+      r = impactRow + 1;
+    }
+    return r + 1;
+  }
+
+  const calc = /** @type {ProgressionCalc} */ (item.calculo);
+  const baseRow = r;
+  writeMemoRow(ws, baseRow, { label: 'Valor base (R$)', values: item.meses.map(() => calc.base), total: sumOf(baseRow, calc.base * 12) });
+  const driverRows = calc.progressoes.map((driver, index) => {
+    const rowNumber = baseRow + 1 + index;
+    const quantities = item.meses.map((month) => month.qtd[index] || 0);
+    writeMemoRow(ws, rowNumber, {
+      label: `Qtd · ${driver.nome || `Progressão ${index + 1}`}`,
+      unit: driver.unitario,
+      values: quantities,
+      total: sumOf(rowNumber, quantities.reduce((sum, value) => sum + value, 0)),
+      money: false,
+    });
+    return rowNumber;
+  });
+  const costRow = baseRow + 1 + calc.progressoes.length;
+  writeMemoRow(ws, costRow, {
+    label: 'Custo (R$)',
+    values: months.map((letter, index) => {
+      const terms = driverRows.map((rowNumber) => `${letter}${rowNumber}*$C$${rowNumber}`);
+      return formula(`ROUND(${[`${letter}${baseRow}`, ...terms].join('+')},2)`, costs[index]);
+    }),
+    total: sumOf(costRow, costs.reduce((sum, value) => sum + value, 0)),
+  });
+  ws.getRow(costRow).font = { bold: true };
+  return costRow + 2;
+};
+
+/**
+ * Aba "Memória de cálculo" (só quando há itens calculados).
+ * @param {*} workbook Workbook.
+ * @param {BudgetSnapshot} snapshot Snapshot.
+ * @returns {void}
+ */
+const buildMemoSheet = (workbook, snapshot) => {
+  const entries = sortedCategories(snapshot).flatMap((category) => itemsOfCategory(snapshot, category.id)
+    .filter((item) => item.tipo !== ITEM_TYPES.FIXED)
+    .map((item) => ({ category, item })));
+  if (entries.length === 0) return;
+  const ws = workbook.addWorksheet('Memória de cálculo', {
+    views: [{ state: 'frozen', xSplit: 2, ySplit: HEADER_ROW }],
+  });
+  ws.columns = [34, 36, 15, 16, ...MONTHS_SHORT.map(() => 12)].map((width) => ({ width }));
+  writeTitle(ws, 'Memória de cálculo', 'Itens com headcount, valor/hora × horas ou base + progressão. Linhas "Custo" são fórmulas.');
+  writeHeader(ws, HEADER_ROW, ['Item', 'Componente', 'Valor por unidade', 'Ano', ...MONTHS_SHORT]);
+  let rowNumber = HEADER_ROW + 1;
+  entries.forEach(({ category, item }) => { rowNumber = writeMemoItem(ws, rowNumber, category, item); });
+};
+
+/**
+ * Gera e baixa o .xlsx do orçamento.
+ * @param {BudgetSnapshot} snapshot Snapshot atual.
+ * @param {{reviewer: string}} context Quem exportou (vai no subtítulo e nas propriedades).
+ * @returns {Promise<void>} Promessa.
+ */
+const exportXlsx = async (snapshot, { reviewer }) => {
+  const started = performance.now();
+  const ExcelJS = await loadVendorScript('exceljs/exceljs.bare.min.js', 'ExcelJS');
+  const workbook = new ExcelJS.Workbook();
+  const now = new Date();
+  workbook.creator = 'Orçamento · MediQuo';
+  workbook.lastModifiedBy = reviewer || 'Orçamento';
+  workbook.created = now;
+  workbook.modified = now;
+  workbook.title = snapshot.config.titulo;
+  const subtitle = [snapshot.config.subtitulo, `exportado em ${formatDateTime(now.toISOString())}${reviewer ? ` por ${reviewer}` : ''}`]
+    .filter(Boolean).join(' · ');
+  buildBudgetSheet(workbook, snapshot, subtitle);
+  buildMemoSheet(workbook, snapshot);
+  const buffer = await workbook.xlsx.writeBuffer();
+  downloadBlob(
+    new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }),
+    fileNameFor(snapshot.config.titulo, 'xlsx'),
+  );
+  console.info('[export] xlsx', { ms: Math.round(performance.now() - started), itens: snapshot.itens.length });
+};
+
+export default exportXlsx;

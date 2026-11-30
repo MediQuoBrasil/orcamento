@@ -11,10 +11,12 @@
  * @property {number} REQUEST_TIMEOUT_MS Timeout por tentativa.
  * @property {number} RETRY_ATTEMPTS Máximo de tentativas em falha transitória.
  * @property {number} POLL_INTERVAL_MS Intervalo de sincronização em segundo plano.
+ * @property {ReadonlyArray<string>} REVIEWERS Nomes oferecidos em "Quem está acessando?" (há também "Outro").
  */
 
 /** @type {Readonly<AppSettings>} */
 const APP_SETTINGS = Object.freeze({
+  REVIEWERS: Object.freeze(['Jayne', 'Vitor', 'Adalberto', 'Vinicius']),
   API_URL: 'https://script.google.com/macros/s/AKfycbycKgH2H84x20t-uPTpiKRgc4K-j_eCoz8BYCgJ-RVUwfas6MyH7jYEuqwT8AZMhQmsMA/exec',
   REQUEST_TIMEOUT_MS: 30000,
   RETRY_ATTEMPTS: 3,

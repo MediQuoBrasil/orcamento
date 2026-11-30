@@ -186,3 +186,39 @@
   .form-row { grid-template-columns: 1fr; }
   .summary-chips { margin-left: 0; }
 }
+
+/* ─── Tipos de cálculo (drawer) ─────────────────────────── */
+.type-segmented { flex-wrap: wrap; }
+.month-unit { font-size: 0.62rem; letter-spacing: 0.04em; text-transform: none; color: var(--color-text-dim); }
+
+.calc-params {
+  display: flex; flex-direction: column; gap: 0.25rem;
+  padding: 0.9rem 1rem 0.2rem; margin-bottom: 1rem;
+  border-radius: var(--radius-sm); border: 1px solid var(--color-border-hover);
+  background: linear-gradient(135deg, rgba(var(--color-primary-rgb), 0.12), rgba(var(--color-primary-rgb), 0.02));
+}
+.calc-params[hidden] { display: none; }
+.calc-params .params-field .input { max-width: 220px; }
+.driver-list { display: flex; flex-direction: column; gap: 0.45rem; margin: 0.35rem 0 0.6rem; }
+.driver-list:empty { display: none; }
+.driver-row { display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; }
+.driver-row .driver-name { flex: 1 1 200px; min-width: 160px; }
+.driver-row .driver-unit { width: 110px; flex: 0 0 auto; }
+.driver-sep { font-size: 0.78rem; color: var(--color-text-muted); white-space: nowrap; }
+.add-driver { align-self: flex-start; }
+
+.prog-grid-wrap { margin-bottom: 1.1rem; overflow-x: auto; border: 1px solid var(--color-border); border-radius: var(--radius-sm); }
+.prog-grid { width: 100%; border-collapse: collapse; font-size: 0.82rem; font-variant-numeric: tabular-nums; }
+.prog-grid th, .prog-grid td { padding: 0.32rem 0.55rem; border-bottom: 1px solid var(--color-border); text-align: right; white-space: nowrap; }
+.prog-grid thead th { position: sticky; top: 0; background: var(--color-surface-2); font-family: var(--font-display); font-size: 0.72rem; font-weight: 600; color: var(--color-text-muted); vertical-align: bottom; }
+.prog-grid thead th small { display: block; font-family: var(--font-body); font-weight: 400; font-size: 0.68rem; color: var(--color-text-dim); }
+.prog-grid th:first-child, .prog-grid td:first-child { text-align: left; }
+.prog-grid tbody th { font-family: var(--font-display); font-weight: 600; font-size: 0.74rem; letter-spacing: 0.04em; text-transform: uppercase; color: var(--color-text-muted); }
+.prog-grid .input-qty { width: 92px; padding: 0.32rem 0.45rem; font-size: 0.82rem; text-align: right; }
+.prog-grid .prog-cost { font-weight: 700; color: var(--color-text); }
+.prog-grid tfoot th, .prog-grid tfoot td { border-bottom: 0; background: var(--color-surface-2); font-weight: 700; }
+.prog-empty { padding: 0.6rem 0.75rem; }
+
+/* Admin: aviso de itens sem justificativa (só aqui, não na página principal) */
+.summary-stat.is-warn strong { color: var(--status-warn-text); }
+.summary-stat small { font-size: 0.68rem; color: var(--color-text-dim); }

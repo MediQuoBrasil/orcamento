@@ -6,13 +6,20 @@
 
 import SEED_DATA from './seed.js';
 import { roundMoney, formatMoney } from './format.js';
+import {
+  ITEM_TYPES, CALC_LIMITS, isItemType, isUnitPriced, normalizeCalc, normalizeMonth,
+} from './calc.js';
+import { normalizeItem } from './model.js';
 
-const STORAGE_KEY = 'orcamento-demo-db-v1';
+const STORAGE_KEY = 'orcamento-demo-db-v2';
 const DEMO_ADMIN_KEY = 'demo-admin-2027';
 const LATENCY_MS = 220;
+const DECIDED = Object.freeze(['aprovado', 'recusado']);
 
 /** @typedef {import('./types.js').BudgetSnapshot} BudgetSnapshot */
 /** @typedef {import('./types.js').BudgetItem} BudgetItem */
+/** @typedef {import('./types.js').MonthEntry} MonthEntry */
+/** @typedef {import('./types.js').ItemCalc} ItemCalc */
 
 /**
  * @typedef {Object} DemoDb
@@ -34,6 +41,29 @@ const uuid = () => window.crypto.randomUUID();
 const now = () => new Date().toISOString();
 
 /**
+ * Converte um item do seed em parâmetros + meses do tipo correspondente.
+ * @param {import('./seed.js').SeedItem} seedItem Item do seed.
+ * @returns {{calculo: ItemCalc, meses: MonthEntry[]}} Dados calculados.
+ */
+const seedItemData = (seedItem) => {
+  const { tipo } = seedItem;
+  if (tipo === ITEM_TYPES.PROGRESSION) {
+    const calculo = normalizeCalc(tipo, { base: seedItem.base, progressoes: seedItem.progressoes });
+    const meses = Array.from({ length: 12 }, (_, index) => normalizeMonth(
+      { qtd: seedItem.progressoes.map((driver) => driver.qtd[index]) },
+      tipo,
+      calculo,
+    ));
+    return { calculo, meses };
+  }
+  if (isUnitPriced(tipo)) {
+    const calculo = normalizeCalc(tipo, { valorAtual: seedItem.valorAtual });
+    return { calculo, meses: seedItem.hc.map((hc, index) => normalizeMonth({ hc, unitario: seedItem.unitario[index] }, tipo, calculo)) };
+  }
+  return { calculo: null, meses: seedItem.valores.map((valor) => normalizeMonth({ valor }, tipo, null)) };
+};
+
+/**
  * Constrói o banco inicial a partir do seed.
  * @returns {DemoDb} Banco.
  */
@@ -53,9 +83,6 @@ const buildSeedDb = () => {
       atualizadoEm: stamp,
     });
     seedCategory.itens.forEach((seedItem, itemIndex) => {
-      const meses = seedItem.tipo === 'headcount'
-        ? seedItem.hc.map((hc, i) => ({ valor: roundMoney(hc * seedItem.unitario[i]), hc, unitario: seedItem.unitario[i] }))
-        : seedItem.valores.map((valor) => ({ valor: roundMoney(valor), hc: null, unitario: null }));
       itens.push({
         id: uuid(),
         categoriaId: categoryId,
@@ -65,12 +92,12 @@ const buildSeedDb = () => {
         ordem: itemIndex,
         justificativa: '',
         status: 'pendente',
-        motivoRecusa: '',
+        motivoDecisao: '',
         decididoPor: '',
         decididoEm: '',
         criadoEm: stamp,
         atualizadoEm: stamp,
-        meses,
+        ...seedItemData(seedItem),
       });
     });
   });
@@ -106,7 +133,11 @@ const saveDb = (db) => {
 const loadDb = () => {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (raw) return JSON.parse(raw);
+    if (raw) {
+      const db = JSON.parse(raw);
+      db.itens = db.itens.map(normalizeItem);
+      return db;
+    }
   } catch (error) {
     console.warn('[demo] banco local corrompido; recriando', error);
   }
@@ -128,27 +159,44 @@ const toSnapshot = (db) => JSON.parse(JSON.stringify({
 }));
 
 /**
- * Normaliza meses (mesmas regras do servidor).
- * @param {*} months Meses.
- * @param {'fixo'|'headcount'} type Tipo.
- * @returns {import('./types.js').MonthEntry[]} Meses.
+ * Valida e normaliza os parâmetros do cálculo (mesmas regras do servidor).
+ * @param {string} tipo Tipo.
+ * @param {*} calculo Parâmetros recebidos.
+ * @returns {ItemCalc} Parâmetros.
  */
-const normalizeMonths = (months, type) => {
-  if (!Array.isArray(months) || months.length !== 12) throw mockError('VALIDATION', 'Informe exatamente 12 meses.');
-  return months.map((month) => {
-    if (type === 'headcount') {
-      const hc = roundMoney(Number(month.hc) || 0);
-      const unitario = roundMoney(Number(month.unitario) || 0);
-      return { valor: roundMoney(hc * unitario), hc, unitario };
-    }
-    return { valor: roundMoney(Number(month.valor) || 0), hc: null, unitario: null };
-  });
+const validateCalc = (tipo, calculo) => {
+  const normalized = normalizeCalc(/** @type {*} */ (tipo), calculo);
+  if (tipo === ITEM_TYPES.PROGRESSION) {
+    const raw = (calculo && calculo.progressoes) || [];
+    if (raw.length > CALC_LIMITS.MAX_DRIVERS) throw mockError('VALIDATION', `Máximo de ${CALC_LIMITS.MAX_DRIVERS} progressões.`);
+    if (normalized.progressoes.some((driver) => !driver.nome.trim())) throw mockError('VALIDATION', 'Dê um nome a cada progressão.');
+  }
+  return normalized;
 };
 
-const monthsChanged = (a, b) => a.some((m, i) => m.valor !== b[i].valor || m.hc !== b[i].hc || m.unitario !== b[i].unitario);
+/**
+ * Normaliza meses (mesmas regras do servidor).
+ * @param {*} months Meses.
+ * @param {string} tipo Tipo.
+ * @param {ItemCalc} calculo Parâmetros.
+ * @returns {MonthEntry[]} Meses.
+ */
+const normalizeMonths = (months, tipo, calculo) => {
+  if (!Array.isArray(months) || months.length !== 12) throw mockError('VALIDATION', 'Informe exatamente 12 meses.');
+  return months.map((month) => normalizeMonth(month, /** @type {*} */ (tipo), calculo));
+};
+
+/**
+ * Indica se algum mês mudou (valor, quantidades ou unitários).
+ * @param {MonthEntry[]} a Antes.
+ * @param {MonthEntry[]} b Depois.
+ * @returns {boolean} true se mudou.
+ */
+const monthsChanged = (a, b) => a.some((m, i) => m.valor !== b[i].valor || m.hc !== b[i].hc
+  || m.unitario !== b[i].unitario || JSON.stringify(m.qtd) !== JSON.stringify(b[i].qtd));
 
 const reopen = (item) => ({
-  ...item, status: 'pendente', motivoRecusa: '', decididoPor: '', decididoEm: '',
+  ...item, status: 'pendente', motivoDecisao: '', decididoPor: '', decididoEm: '',
 });
 
 /**
@@ -208,11 +256,13 @@ const HANDLERS = {
   saveItem: (db, { item }, autor) => {
     const nome = String(item.nome || '').trim();
     if (!nome) throw mockError('VALIDATION', 'Campo "nome" é obrigatório.');
+    if (!isItemType(item.tipo)) throw mockError('VALIDATION', 'Campo "tipo" inválido.');
     if (!db.categorias.some((c) => c.id === item.categoriaId)) throw mockError('NOT_FOUND', 'Categoria não encontrada.');
-    const meses = normalizeMonths(item.meses, item.tipo);
+    const calculo = validateCalc(item.tipo, item.calculo);
+    const meses = normalizeMonths(item.meses, item.tipo, calculo);
     const index = db.itens.findIndex((existing) => existing.id === item.id);
     const fields = {
-      categoriaId: item.categoriaId, nome, detalhe: item.detalhe || '', justificativa: item.justificativa || '', tipo: item.tipo, meses, atualizadoEm: now(),
+      categoriaId: item.categoriaId, nome, detalhe: item.detalhe || '', justificativa: item.justificativa || '', tipo: item.tipo, calculo, meses, atualizadoEm: now(),
     };
     if (index >= 0) {
       const current = db.itens[index];
@@ -226,7 +276,7 @@ const HANDLERS = {
         ...fields,
         ordem: db.itens.filter((i) => i.categoriaId === item.categoriaId).length,
         status: 'pendente',
-        motivoRecusa: '',
+        motivoDecisao: '',
         decididoPor: '',
         decididoEm: '',
         criadoEm: now(),
@@ -262,29 +312,30 @@ const HANDLERS = {
     const current = db.itens[index];
     const next = current.meses.map((m) => ({ ...m }));
     meses.forEach((patch) => {
-      next[patch.index] = current.tipo === 'headcount'
-        ? { hc: roundMoney(patch.hc), unitario: roundMoney(patch.unitario), valor: roundMoney(patch.hc * patch.unitario) }
-        : { valor: roundMoney(patch.valor), hc: null, unitario: null };
+      next[patch.index] = normalizeMonth(patch, current.tipo, current.calculo);
     });
     let updated = { ...current, meses: next, atualizadoEm: now() };
     if (current.status !== 'pendente' && monthsChanged(current.meses, next)) updated = reopen(updated);
     db.itens[index] = updated;
-    return commit(db, 'item.valores', `Alterou valores de "${current.nome}" (${meses.length} mês(es))`, autor);
+    const total = formatMoney(roundMoney(next.reduce((sum, m) => sum + m.valor, 0)));
+    return commit(db, 'item.valores', `Alterou valores de "${current.nome}" (${meses.length} mês(es)) → ${total}/ano`, autor);
   },
 
   setDecision: (db, { itemIds, status, motivo }, autor) => {
+    const note = DECIDED.includes(status) ? String(motivo || '').trim().slice(0, 1000) : '';
     const names = [];
     db.itens = db.itens.map((item) => {
       if (!itemIds.includes(item.id)) return item;
       names.push(item.nome);
       if (status === 'pendente') return reopen(item);
       return {
-        ...item, status, motivoRecusa: status === 'recusado' ? (motivo || '') : '', decididoPor: autor || '', decididoEm: now(),
+        ...item, status, motivoDecisao: note, decididoPor: autor || '', decididoEm: now(),
       };
     });
     const verb = { aprovado: 'Aprovou', recusado: 'Recusou', pendente: 'Reabriu' }[status];
     const label = names.length === 1 ? `"${names[0]}"` : `${names.length} itens`;
-    return commit(db, `item.${status}`, `${verb} ${label}${motivo && status === 'recusado' ? ` — motivo: ${motivo}` : ''}`, autor);
+    const suffix = note ? ` — ${status === 'recusado' ? 'motivo' : 'justificativa'}: ${note}` : '';
+    return commit(db, `item.${status}`, `${verb} ${label}${suffix}`, autor);
   },
 
   updateConfig: (db, { config }, autor) => {

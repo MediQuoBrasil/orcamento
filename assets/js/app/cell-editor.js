@@ -1,6 +1,8 @@
 /**
- * @fileoverview Popover de edição de um mês: valor fixo OU headcount × valor unitário,
- * com opção de replicar para os meses seguintes.
+ * @fileoverview Popover de edição de um mês, conforme o tipo do item:
+ * valor fixo; quantidade × valor unitário (headcount ou horas × valor da hora); ou as quantidades
+ * de cada progressão (a base e os valores por unidade são definidos no /admin/).
+ * Opção de replicar para os meses seguintes.
  */
 
 import { h, icon } from '../core/dom.js';
@@ -9,15 +11,20 @@ import {
 } from '../core/format.js';
 import { pushLayer, positionFloating } from '../core/ui.js';
 import { STATUS } from '../core/model.js';
+import {
+  ITEM_TYPES, TYPE_META, isUnitPriced, normalizeMonth,
+} from '../core/calc.js';
 
 /** @typedef {import('../core/types.js').BudgetItem} BudgetItem */
+/** @typedef {import('../core/types.js').ProgressionCalc} ProgressionCalc */
 
 /**
  * @typedef {Object} MonthPatch
  * @property {number} index Mês 0–11.
  * @property {number} [valor] Valor (fixo).
- * @property {number} [hc] Headcount.
- * @property {number} [unitario] Valor unitário.
+ * @property {number} [hc] Headcount ou horas.
+ * @property {number} [unitario] Valor unitário ou valor da hora.
+ * @property {number[]} [qtd] Quantidades das progressões.
  */
 
 let activeClose = null;
@@ -37,6 +44,95 @@ const moneyField = (label, value, id) => {
 };
 
 /**
+ * Campo de quantidade com botões − / +.
+ * @param {string} label Rótulo.
+ * @param {?number} value Valor inicial.
+ * @param {string} id Id do input.
+ * @param {string} [hint] Dica abaixo do rótulo.
+ * @returns {{wrap: HTMLElement, input: HTMLInputElement}} Campo.
+ */
+const stepperField = (label, value, id, hint) => {
+  const input = /** @type {HTMLInputElement} */ (h('input', {
+    id, inputmode: 'decimal', autocomplete: 'off', value: formatQuantity(value || 0), 'aria-label': label,
+  }));
+  const step = (delta) => {
+    const current = parseDecimal(input.value) || 0;
+    input.value = formatQuantity(Math.max(0, roundMoney(current + delta)));
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const wrap = h(
+    'div',
+    { class: 'field' },
+    h('span', { class: 'field-label', text: label }),
+    hint && h('span', { class: 'field-hint', text: hint }),
+    h(
+      'div',
+      { class: 'stepper' },
+      h('button', { type: 'button', 'aria-label': `Diminuir ${label}`, text: '−', onClick: () => step(-1) }),
+      input,
+      h('button', { type: 'button', 'aria-label': `Aumentar ${label}`, text: '+', onClick: () => step(1) }),
+    ),
+  );
+  return { wrap, input };
+};
+
+/**
+ * Corpo do editor e leitor de valores para o tipo do item.
+ * @param {BudgetItem} item Item.
+ * @param {number} monthIndex Mês.
+ * @param {string} uid Prefixo de ids.
+ * @returns {{body: HTMLElement, sub: string, readValues: function(): ?Object}} Partes.
+ */
+const buildEditor = (item, monthIndex, uid) => {
+  const month = item.meses[monthIndex];
+  if (isUnitPriced(item.tipo)) {
+    const meta = TYPE_META[item.tipo];
+    const qty = stepperField(meta.qtyLabel, month.hc, `${uid}-qty`);
+    const unit = moneyField(`${meta.unitLabel} (R$)`, month.unitario, `${uid}-unit`);
+    return {
+      body: h('div', { class: 'hc-grid' }, qty.wrap, h('span', { class: 'hc-times', text: '×' }), unit.wrap),
+      sub: `Custo = ${meta.qtyLabel.toLowerCase()} × ${meta.unitLabel.toLowerCase()}`,
+      readValues: () => {
+        const hc = parseDecimal(qty.input.value);
+        const unitario = parseDecimal(unit.input.value);
+        return hc === null || unitario === null ? null : { hc: roundMoney(hc), unitario: roundMoney(unitario) };
+      },
+    };
+  }
+  if (item.tipo === ITEM_TYPES.PROGRESSION) {
+    const calc = /** @type {ProgressionCalc} */ (item.calculo);
+    const fields = calc.progressoes.map((driver, index) => stepperField(
+      driver.nome || `Progressão ${index + 1}`,
+      month.qtd[index],
+      `${uid}-q${index}`,
+      `${formatMoney(driver.unitario)} por unidade`,
+    ));
+    return {
+      body: h(
+        'div',
+        { class: 'prog-editor' },
+        h('div', { class: 'prog-editor-base' }, h('span', { text: 'Valor base' }), h('strong', { text: formatMoney(calc.base) })),
+        fields.map((field) => field.wrap),
+      ),
+      sub: 'Custo = base + quantidade × valor de cada progressão',
+      readValues: () => {
+        const qtd = fields.map((field) => parseDecimal(field.input.value));
+        return qtd.some((value) => value === null) ? null : { qtd: qtd.map(roundMoney) };
+      },
+    };
+  }
+  const field = moneyField('Valor do mês (R$)', month.valor, `${uid}-valor`);
+  return {
+    body: field.wrap,
+    sub: 'Valor fixo mensal',
+    readValues: () => {
+      const valor = parseDecimal(field.input.value);
+      return valor === null ? null : { valor: roundMoney(valor) };
+    },
+  };
+};
+
+/**
  * Abre o editor ancorado à célula.
  * @param {HTMLElement} anchor Célula.
  * @param {BudgetItem} item Item.
@@ -46,58 +142,12 @@ const moneyField = (label, value, id) => {
  */
 const openCellEditor = (anchor, item, monthIndex, { onSave }) => {
   if (activeClose) activeClose();
-  const month = item.meses[monthIndex];
-  const isHeadcount = item.tipo === 'headcount';
   const uid = `ce-${Date.now()}`;
+  const { body, sub, readValues } = buildEditor(item, monthIndex, uid);
 
   const result = h('strong', {});
   const replicate = /** @type {HTMLInputElement} */ (h('input', { type: 'checkbox' }));
   const errors = h('div', { class: 'field-hint', role: 'alert' });
-
-  let readValues;
-  let body;
-
-  if (isHeadcount) {
-    const hcInput = /** @type {HTMLInputElement} */ (h('input', {
-      id: `${uid}-hc`, inputmode: 'decimal', autocomplete: 'off', value: formatQuantity(month.hc), 'aria-label': 'Headcount',
-    }));
-    const step = (delta) => {
-      const current = parseDecimal(hcInput.value) || 0;
-      hcInput.value = formatQuantity(Math.max(0, roundMoney(current + delta)));
-      hcInput.dispatchEvent(new Event('input'));
-    };
-    const unit = moneyField('Valor unitário (R$)', month.unitario, `${uid}-unit`);
-    body = h(
-      'div',
-      { class: 'hc-grid' },
-      h(
-        'div',
-        { class: 'field' },
-        h('span', { class: 'field-label', text: 'Headcount' }),
-        h(
-          'div',
-          { class: 'stepper' },
-          h('button', { type: 'button', 'aria-label': 'Diminuir', text: '−', onClick: () => step(-1) }),
-          hcInput,
-          h('button', { type: 'button', 'aria-label': 'Aumentar', text: '+', onClick: () => step(1) }),
-        ),
-      ),
-      h('span', { class: 'hc-times', text: '×' }),
-      unit.wrap,
-    );
-    readValues = () => {
-      const hc = parseDecimal(hcInput.value);
-      const unitario = parseDecimal(unit.input.value);
-      return hc === null || unitario === null ? null : { hc: roundMoney(hc), unitario: roundMoney(unitario) };
-    };
-  } else {
-    const field = moneyField('Valor do mês (R$)', month.valor, `${uid}-valor`);
-    body = field.wrap;
-    readValues = () => {
-      const valor = parseDecimal(field.input.value);
-      return valor === null ? null : { valor: roundMoney(valor) };
-    };
-  }
 
   const refresh = () => {
     const values = readValues();
@@ -105,7 +155,7 @@ const openCellEditor = (anchor, item, monthIndex, { onSave }) => {
       result.textContent = '—';
       return;
     }
-    const cost = isHeadcount ? roundMoney(values.hc * values.unitario) : values.valor;
+    const cost = normalizeMonth(values, item.tipo, item.calculo).valor;
     const months = replicate.checked ? 12 - monthIndex : 1;
     result.textContent = months > 1 ? `${formatMoney(cost)} × ${months} meses` : formatMoney(cost);
   };
@@ -155,7 +205,7 @@ const openCellEditor = (anchor, item, monthIndex, { onSave }) => {
       onChange: refresh,
     },
     h('div', { class: 'cell-editor-title', text: `${item.nome} · ${MONTHS_LONG[monthIndex]}` }),
-    h('div', { class: 'cell-editor-sub', text: isHeadcount ? 'Custo = headcount × valor unitário' : 'Valor fixo mensal' }),
+    h('div', { class: 'cell-editor-sub', text: sub }),
     body,
     h('div', { class: 'result-line' }, h('span', { text: 'Custo' }), result),
     monthIndex < 11 && h('label', { class: 'editor-check' }, replicate, `Replicar até Dezembro (${12 - monthIndex} meses)`),

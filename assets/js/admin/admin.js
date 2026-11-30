@@ -9,7 +9,10 @@ import {
 } from '../core/ui.js';
 import { callApi, isDemoMode } from '../core/api.js';
 import { resetDemoDb } from '../core/mock-backend.js';
-import { itemsOfCategory, itemYearTotal, newId } from '../core/model.js';
+import {
+  itemsOfCategory, itemYearTotal, newId, normalizeSnapshot,
+} from '../core/model.js';
+import { ITEM_TYPES, isUnitPriced } from '../core/calc.js';
 import { formatMoney } from '../core/format.js';
 import { getStoredKey, storeKey, showGate } from './auth-gate.js';
 import renderBuilder from './builder.js';
@@ -90,7 +93,7 @@ const handleUnauthorized = async () => {
  */
 const reload = async () => {
   try {
-    state.snapshot = await callApi('getBudget');
+    state.snapshot = normalizeSnapshot(await callApi('getBudget'));
     state.hasError = false;
     render();
   } catch (error) {
@@ -121,7 +124,7 @@ const write = async (action, payload, { optimistic, success } = {}) => {
     state.pendingWrites -= 1;
     state.hasError = false;
     if (state.pendingWrites === 0) {
-      state.snapshot = snapshot;
+      state.snapshot = normalizeSnapshot(snapshot);
       render();
     }
     if (success) showToast(success, 'success');
@@ -179,6 +182,18 @@ const createCategory = async (nome) => {
 };
 
 /**
+ * Campos de um mês enviados ao servidor (o custo é sempre recalculado lá).
+ * @param {import('../core/types.js').MonthEntry} month Mês.
+ * @param {import('../core/types.js').ItemType} type Tipo do item.
+ * @returns {Object} Payload do mês.
+ */
+const monthPayload = (month, type) => {
+  if (isUnitPriced(type)) return { hc: month.hc || 0, unitario: month.unitario || 0 };
+  if (type === ITEM_TYPES.PROGRESSION) return { qtd: (month.qtd || []).map((value) => value || 0) };
+  return { valor: month.valor || 0 };
+};
+
+/**
  * Salva um item vindo do drawer.
  * @param {BudgetItem} item Item.
  * @param {boolean} isNew Se é criação.
@@ -191,10 +206,9 @@ const saveItem = (item, isNew) => write('saveItem', {
     nome: item.nome,
     detalhe: item.detalhe,
     tipo: item.tipo,
+    calculo: item.calculo,
     justificativa: item.justificativa,
-    meses: item.meses.map((month) => (item.tipo === 'headcount'
-      ? { hc: month.hc || 0, unitario: month.unitario || 0 }
-      : { valor: month.valor || 0 })),
+    meses: item.meses.map((month) => monthPayload(month, item.tipo)),
   },
 }, { success: isNew ? `Item "${item.nome}" criado.` : `Item "${item.nome}" salvo.` });
 
