@@ -109,7 +109,33 @@ const insightCard = (iconName, title, text, tone = '') => h(
 );
 
 /**
- * Renderiza destaques calculados a partir dos dados.
+ * Destaque da evolução do custo mensal ao longo do ano (primeiro mês com custo → Dezembro).
+ * Sem evolução mensurável, mostra o mês de pico.
+ * @param {number[]} months Totais mensais.
+ * @returns {?HTMLElement} Card.
+ */
+const trendInsight = (months) => {
+  const start = months.findIndex((value) => value > 0);
+  if (start < 0) return null;
+  const last = months.length - 1;
+  const first = months[start];
+  const end = months[last];
+  const change = (end - first) / first;
+  if (start === last || Math.abs(change) < 0.01) {
+    const peak = months.indexOf(Math.max(...months));
+    return insightCard('sparkle', start === last ? `Custo concentrado em ${MONTHS_LONG[last]}` : 'Custo estável ao longo do ano', `Pico de ${formatMoney(months[peak])} em ${MONTHS_LONG[peak]}.`);
+  }
+  const growing = change > 0;
+  return insightCard(
+    growing ? 'trendUp' : 'trendDown',
+    `${growing ? 'Crescimento' : 'Queda'} de ${formatPercent(Math.abs(change))} no ano`,
+    `De ${formatMoney(first)} em ${MONTHS_LONG[start]} para ${formatMoney(end)} em ${MONTHS_LONG[last]}.`,
+  );
+};
+
+/**
+ * Renderiza destaques calculados a partir dos dados (pensados para quem aprova:
+ * evolução, concentração por categoria e por item, andamento das decisões).
  * @param {HTMLElement} el Contêiner.
  * @param {BudgetSnapshot} snapshot Snapshot.
  * @param {BudgetSummary} summary Resumo.
@@ -123,27 +149,23 @@ const renderInsights = (el, snapshot, summary) => {
     return;
   }
   el.hidden = false;
-  const average = requested.year / 12;
-  const peakIndex = requested.months.indexOf(Math.max(...requested.months));
-  const peakValue = requested.months[peakIndex];
-  const delta = average > 0 ? (peakValue - average) / average : 0;
+  const share = (value) => formatPercent(requested.year ? value / requested.year : 0);
 
   const categoryTotals = sortedCategories(snapshot).map((category) => ({
     category,
     total: itemsOfCategory(snapshot, category.id).reduce((sum, item) => sum + itemYearTotal(item), 0),
   })).sort((a, b) => b.total - a.total);
   const top = categoryTotals[0];
-
-  const missingJustification = snapshot.itens.filter((item) => !item.justificativa.trim()).length;
+  const topItem = snapshot.itens
+    .map((item) => ({ item, total: itemYearTotal(item) }))
+    .sort((a, b) => b.total - a.total)[0];
   const decided = counts.aprovado + counts.recusado;
 
   el.append(
-    insightCard('sparkle', `Pico em ${MONTHS_LONG[peakIndex]}`, `${formatMoney(peakValue)} no mês — ${formatPercent(Math.abs(delta))} ${delta >= 0 ? 'acima' : 'abaixo'} da média mensal.`),
-    top && insightCard('layers', `${top.category.nome} lidera`, `Concentra ${formatPercent(requested.year ? top.total / requested.year : 0)} do orçamento (${formatMoney(top.total)}).`),
+    trendInsight(requested.months),
+    top && insightCard('layers', `${top.category.nome} lidera`, `Concentra ${share(top.total)} do orçamento (${formatMoney(top.total)}).`),
+    topItem && topItem.total > 0 && insightCard('target', `Maior item: ${topItem.item.nome}`, `${formatMoney(topItem.total)} no ano — ${share(topItem.total)} do total solicitado.`),
     insightCard('check', `${decided} de ${counts.total} itens decididos`, decided === counts.total ? 'Orçamento totalmente revisado.' : `${counts.pendente} ainda aguardam aprovação ou recusa.`),
-    missingJustification > 0
-      ? insightCard('message', `${missingJustification} ${missingJustification === 1 ? 'item' : 'itens'} sem justificativa`, 'Justificativas ajudam na aprovação — adicione pelo /admin/.', 'warn')
-      : insightCard('message', 'Todos os itens justificados', 'Cada custo tem contexto para quem aprova.'),
   );
 };
 

@@ -3,13 +3,23 @@
  */
 
 /**
+ * @typedef {Object} SeedDriver
+ * @property {string} nome
+ * @property {number} unitario Valor por unidade.
+ * @property {number[]} qtd Quantidade de cada mês.
+ */
+
+/**
  * @typedef {Object} SeedItem
  * @property {string} nome
  * @property {string} detalhe
- * @property {'fixo'|'headcount'} tipo
- * @property {number[]} [valores]
- * @property {number[]} [hc]
- * @property {number[]} [unitario]
+ * @property {'fixo'|'headcount'|'hora'|'progressao'} tipo
+ * @property {number[]} [valores] Valores mensais (fixo).
+ * @property {number[]} [hc] Headcount (headcount) ou horas (hora) de cada mês.
+ * @property {number[]} [unitario] Valor unitário (headcount) ou valor da hora (hora) de cada mês.
+ * @property {?number} [valorAtual] Valor da hora vigente hoje (hora).
+ * @property {number} [base] Valor base mensal (progressao).
+ * @property {SeedDriver[]} [progressoes] Progressões (progressao).
  */
 
 /**
@@ -188,21 +198,46 @@ const SEED_DATA = Object.freeze([
       },
       {
         "nome": "AgendaZap",
-        "detalhe": "Assinatura mensal",
-        "tipo": "fixo",
-        "valores": [
-          154,
-          154,
-          154,
-          154,
-          154,
-          154,
-          154,
-          154,
-          154,
-          154,
-          154,
-          154
+        "detalhe": "Mensalidade base + profissional adicional + serviço",
+        "tipo": "progressao",
+        "base": 314,
+        "progressoes": [
+          {
+            "nome": "Profissional adicional",
+            "unitario": 4.7,
+            "qtd": [
+              3,
+              6,
+              9,
+              12,
+              15,
+              18,
+              21,
+              24,
+              27,
+              30,
+              33,
+              36
+            ]
+          },
+          {
+            "nome": "Serviço",
+            "unitario": 0.3,
+            "qtd": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ]
+          }
         ]
       },
       {
@@ -394,21 +429,36 @@ const SEED_DATA = Object.freeze([
       },
       {
         "nome": "Gestores de escala",
-        "detalhe": "Escala médica",
-        "tipo": "fixo",
-        "valores": [
-          2850,
-          2850,
-          2850,
-          2850,
-          2850,
-          2850,
-          2850,
-          2850,
-          2850,
-          2850,
-          2850,
-          2850
+        "detalhe": "Valor/hora da gestão de escala (simulação de horas)",
+        "tipo": "hora",
+        "valorAtual": 30,
+        "hc": [
+          80,
+          80,
+          80,
+          80,
+          80,
+          80,
+          80,
+          80,
+          80,
+          80,
+          80,
+          80
+        ],
+        "unitario": [
+          35,
+          35,
+          35,
+          35,
+          35,
+          35,
+          35,
+          35,
+          35,
+          35,
+          35,
+          35
         ]
       },
       {

@@ -11,6 +11,7 @@ import {
 import { sparkBars } from '../core/charts.js';
 import { pushLayer, positionFloating } from '../core/ui.js';
 import { statusPill } from '../app/table.js';
+import { TYPE_META } from '../core/calc.js';
 
 /** @typedef {import('../core/types.js').BudgetSnapshot} BudgetSnapshot */
 /** @typedef {import('../core/types.js').BudgetItem} BudgetItem */
@@ -158,7 +159,9 @@ const renderItemRow = (item, category, handlers, moveByKeyboard) => {
         'div',
         { class: 'item-title' },
         h('span', { class: 'name', text: item.nome }),
-        item.tipo === 'headcount' ? h('span', { class: 'chip-hc', text: 'HC' }) : h('span', { class: 'chip-fixed', text: 'FIXO' }),
+        TYPE_META[item.tipo].chip
+          ? h('span', { class: ['chip-hc', `chip-${item.tipo}`], title: TYPE_META[item.tipo].formula, text: TYPE_META[item.tipo].chip })
+          : h('span', { class: 'chip-fixed', text: 'FIXO' }),
       ),
       h(
         'div',
@@ -394,7 +397,13 @@ const renderSummary = (el, snapshot, handlers) => {
     h('div', { class: 'summary-divider' }),
     h('div', { class: 'summary-stat' }, h('span', { class: 'eyebrow', text: 'Categorias' }), h('strong', { text: String(snapshot.categorias.length) })),
     h('div', { class: 'summary-stat' }, h('span', { class: 'eyebrow', text: 'Itens' }), h('strong', { text: String(summary.counts.total) })),
-    h('div', { class: 'summary-stat' }, h('span', { class: 'eyebrow', text: 'Sem justificativa' }), h('strong', { text: String(missing) })),
+    h(
+      'div',
+      { class: ['summary-stat', missing > 0 && 'is-warn'], title: missing > 0 && 'Justificativas ajudam na aprovação. Este aviso aparece só aqui no admin.' },
+      h('span', { class: 'eyebrow', text: 'Sem justificativa' }),
+      h('strong', { text: String(missing) }),
+      missing > 0 && h('small', { text: 'ajudam na aprovação' }),
+    ),
     suggestions.length > 0 && h(
       'div',
       { class: 'summary-chips' },

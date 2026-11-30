@@ -139,11 +139,14 @@ const hasOpenLayer = () => layerStack.length > 0;
 /**
  * Abre um modal acessível.
  * @param {{title: string, text?: string, body?: Node, actions: ModalAction[], width?: number,
- *   onDismiss?: function(): void}} options Opções. `onDismiss` roda ao fechar sem ação (Esc/overlay).
+ *   onDismiss?: function(): void, dismissible?: boolean, autoFocus?: boolean}} options Opções.
+ *   `onDismiss` roda ao fechar sem ação (Esc/overlay); com `dismissible: false`, Esc e clique fora
+ *   não fecham (escolha obrigatória); com `autoFocus: false`, o foco vai para o diálogo (nenhuma
+ *   opção parece pré-selecionada).
  * @returns {function(): void} Função para fechar.
  */
 const openModal = ({
-  title, text, body, actions, width, onDismiss,
+  title, text, body, actions, width, onDismiss, dismissible = true, autoFocus = true,
 }) => {
   const previousFocus = /** @type {?HTMLElement} */ (document.activeElement);
   const titleId = `modal-title-${Math.random().toString(36).slice(2, 8)}`;
@@ -160,7 +163,7 @@ const openModal = ({
   };
 
   const dismiss = () => {
-    if (closed) return;
+    if (closed || !dismissible) return;
     close();
     if (onDismiss) onDismiss();
   };
@@ -211,6 +214,11 @@ const openModal = ({
   document.body.appendChild(overlay);
   unregister = pushLayer(dismiss);
 
+  if (!autoFocus) {
+    form.tabIndex = -1;
+    form.focus();
+    return close;
+  }
   const firstInput = form.querySelector('input, textarea, select');
   const primary = buttons.find((entry) => entry.action.submit) || buttons[buttons.length - 1];
   (firstInput || (primary && primary.button)).focus();

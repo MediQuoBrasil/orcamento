@@ -1,5 +1,6 @@
 /**
- * @fileoverview Drawer de criação/edição de item: dados, tipo (fixo × headcount), 12 meses,
+ * @fileoverview Drawer de criação/edição de item: dados, como o custo é calculado (valor fixo,
+ * headcount × valor, valor/hora × horas ou base + progressão), parâmetros do cálculo, 12 meses,
  * ferramentas de preenchimento rápido, prévia anual e justificativa.
  */
 
@@ -8,13 +9,21 @@ import {
   MONTHS_SHORT, MONTHS_LONG, formatMoney, formatQuantity, parseDecimal, toInputValue, roundMoney,
 } from '../core/format.js';
 import {
-  convertMonths, emptyMonths, itemMonthValues, itemYearTotal, sortedCategories, newId, STATUS,
+  itemMonthValues, itemYearTotal, sortedCategories, newId, STATUS,
 } from '../core/model.js';
+import {
+  ITEM_TYPES, TYPE_META, TYPE_ORDER, CALC_LIMITS, isUnitPriced, convertItem, emptyMonths,
+  recomputeMonths, monthCost, hourlyTotals, simulateHourly,
+} from '../core/calc.js';
 import { sparkBars } from '../core/charts.js';
 import { pushLayer, confirmDialog, showToast } from '../core/ui.js';
 
 /** @typedef {import('../core/types.js').BudgetItem} BudgetItem */
 /** @typedef {import('../core/types.js').BudgetSnapshot} BudgetSnapshot */
+/** @typedef {import('../core/types.js').ItemType} ItemType */
+/** @typedef {import('../core/types.js').MonthEntry} MonthEntry */
+/** @typedef {import('../core/types.js').HourlyCalc} HourlyCalc */
+/** @typedef {import('../core/types.js').ProgressionCalc} ProgressionCalc */
 
 const LIMITS = Object.freeze({ NAME: 120, DETAIL: 160, JUSTIFICATION: 2000 });
 
@@ -39,16 +48,17 @@ const blankItem = (categoryId) => ({
   categoriaId: categoryId,
   nome: '',
   detalhe: '',
-  tipo: 'fixo',
+  tipo: ITEM_TYPES.FIXED,
+  calculo: null,
   ordem: 0,
   justificativa: '',
   status: STATUS.PENDING,
-  motivoRecusa: '',
+  motivoDecisao: '',
   decididoPor: '',
   decididoEm: '',
   criadoEm: '',
   atualizadoEm: '',
-  meses: emptyMonths('fixo'),
+  meses: emptyMonths(ITEM_TYPES.FIXED, null),
 });
 
 /**
@@ -62,6 +72,14 @@ const monthSelect = (selected, label) => /** @type {HTMLSelectElement} */ (h(
   { class: 'select', 'aria-label': label },
   MONTHS_LONG.map((name, index) => h('option', { value: String(index), text: name, selected: index === selected })),
 ));
+
+/**
+ * Nome exibido de uma progressão.
+ * @param {{nome: string}} driver Progressão.
+ * @param {number} index Posição.
+ * @returns {string} Nome.
+ */
+const driverName = (driver, index) => driver.nome.trim() || `Progressão ${index + 1}`;
 
 /**
  * Abre o drawer do item.
@@ -78,6 +96,7 @@ const openItemDrawer = ({
   const invalid = new Set();
   const categories = sortedCategories(snapshot);
   const colorOf = () => (categories.find((category) => category.id === draft.categoriaId) || { cor: 1 }).cor;
+  const progression = () => /** @type {ProgressionCalc} */ (draft.calculo);
 
   // ─── Campos básicos ─────────────────────────────────────
   const nameInput = /** @type {HTMLInputElement} */ (h('input', {
@@ -105,9 +124,51 @@ const openItemDrawer = ({
 
   // ─── Regiões dinâmicas ──────────────────────────────────
   const preview = h('div', { class: 'preview-card' });
-  const typeGroup = h('div', { class: 'segmented', role: 'group', 'aria-label': 'Tipo de custo' });
+  const typeGroup = h('div', { class: 'segmented type-segmented', role: 'group', 'aria-label': 'Como o custo é calculado' });
+  const typeHint = h('span', { class: 'field-hint' });
+  const params = h('div', { class: 'calc-params' });
   const tools = h('div', { class: 'tools' });
-  const grid = h('div', { class: 'month-grid' });
+  const grid = h('div', {});
+
+  /**
+   * Input numérico pt-BR validado ao digitar (inválido fica vermelho e bloqueia o salvar).
+   * @param {{value: ?number, key: string, label: string, onValue: function(?number): void,
+   *   money?: boolean, allowEmpty?: boolean, className?: string, placeholder?: string}} props Props.
+   * @returns {HTMLInputElement} Input.
+   */
+  const numberInput = ({
+    value, key, label, onValue, money = true, allowEmpty = false, className = '', placeholder = '',
+  }) => {
+    const format = (number) => {
+      if (number === null) return '';
+      return money ? toInputValue(number) : formatQuantity(number);
+    };
+    let current = value;
+    const input = /** @type {HTMLInputElement} */ (h('input', {
+      class: ['input', money && 'input-money', className],
+      inputmode: 'decimal',
+      autocomplete: 'off',
+      'aria-label': label,
+      placeholder,
+      value: format(value),
+    }));
+    input.addEventListener('input', () => {
+      const raw = input.value.trim();
+      let parsed = parseDecimal(raw);
+      if (raw === '') parsed = allowEmpty ? null : 0;
+      else if (parsed === null) {
+        invalid.add(key);
+        input.classList.add('is-invalid');
+        return;
+      }
+      invalid.delete(key);
+      input.classList.remove('is-invalid');
+      current = parsed === null ? null : roundMoney(parsed);
+      onValue(current);
+    });
+    input.addEventListener('blur', () => { if (!invalid.has(key)) input.value = format(current); });
+    return input;
+  };
 
   /**
    * Prévia do total anual.
@@ -117,117 +178,309 @@ const openItemDrawer = ({
     const total = itemYearTotal(draft);
     const values = itemMonthValues(draft);
     const activeMonths = values.filter((value) => value > 0).length;
+    let sub = `${activeMonths} ${activeMonths === 1 ? 'mês' : 'meses'} com custo · média ${formatMoney(total / 12)}/mês`;
+    if (draft.tipo === ITEM_TYPES.HOURLY) {
+      const totals = hourlyTotals(draft);
+      const { valorAtual } = /** @type {HourlyCalc} */ (draft.calculo);
+      sub = `${formatQuantity(totals.hours)} h no ano · média ${formatMoney(total / 12)}/mês`;
+      if (valorAtual !== null) {
+        const impact = roundMoney(total - simulateHourly(draft, valorAtual));
+        sub += ` · ${impact >= 0 ? '+' : '−'}${formatMoney(Math.abs(impact))} vs. valor atual`;
+      }
+    } else if (draft.tipo === ITEM_TYPES.PROGRESSION) {
+      const baseYear = roundMoney(progression().base * 12);
+      sub = `Base ${formatMoney(baseYear)}/ano + progressões ${formatMoney(roundMoney(total - baseYear))}/ano`;
+    }
     clear(preview).append(
       h(
         'div',
         {},
         h('div', { class: 'eyebrow', text: `Total no ano ${snapshot.config.ano}` }),
         h('div', { class: 'preview-total', text: formatMoney(total) }),
-        h('div', { class: 'preview-sub', text: `${activeMonths} ${activeMonths === 1 ? 'mês' : 'meses'} com custo · média ${formatMoney(total / 12)}/mês` }),
+        h('div', { class: 'preview-sub', text: sub }),
       ),
       sparkBars(values, colorOf(), { width: 150, height: 44 }),
     );
   }
 
-  /**
-   * Linha de resultado de um mês headcount.
-   * @param {number} index Mês.
-   * @returns {string} Texto.
-   */
-  const monthResultText = (index) => `= ${formatMoney(itemMonthValues(draft)[index])}`;
+  // ─── Grade dos meses ────────────────────────────────────
 
   /**
-   * Input numérico vinculado a um campo do mês.
-   * @param {number} index Mês.
-   * @param {'valor'|'hc'|'unitario'} field Campo.
-   * @param {HTMLElement} [resultEl] Elemento de resultado a atualizar.
-   * @returns {HTMLInputElement} Input.
+   * Grade para valor fixo e tipos por unidade (cards por mês).
+   * @returns {HTMLElement} Grade.
    */
-  const boundInput = (index, field, resultEl) => {
-    const key = `${index}:${field}`;
-    const input = /** @type {HTMLInputElement} */ (h('input', {
-      class: ['input', field !== 'hc' && 'input-money'],
-      inputmode: 'decimal',
-      autocomplete: 'off',
-      value: field === 'hc' ? formatQuantity(draft.meses[index].hc) : toInputValue(draft.meses[index][field]),
-      'aria-label': `${field === 'hc' ? 'Headcount' : field === 'unitario' ? 'Valor unitário' : 'Valor'} de ${MONTHS_LONG[index]}`,
-    }));
-    input.addEventListener('input', () => {
-      const parsed = input.value.trim() === '' ? 0 : parseDecimal(input.value);
-      if (parsed === null) {
-        invalid.add(key);
-        input.classList.add('is-invalid');
+  const renderCardsGrid = () => {
+    const unitPriced = isUnitPriced(draft.tipo);
+    const meta = TYPE_META[draft.tipo];
+    const wrap = h('div', { class: 'month-grid' });
+    MONTHS_SHORT.forEach((label, index) => {
+      const month = draft.meses[index];
+      if (!unitPriced) {
+        wrap.appendChild(h(
+          'div',
+          { class: 'month-card' },
+          h('div', { class: 'month-label' }, h('span', { text: label })),
+          numberInput({
+            value: month.valor,
+            key: `${index}:valor`,
+            label: `Valor de ${MONTHS_LONG[index]}`,
+            onValue: (value) => { month.valor = value; renderPreview(); },
+          }),
+        ));
         return;
       }
-      invalid.delete(key);
-      input.classList.remove('is-invalid');
-      draft.meses[index][field] = roundMoney(parsed);
-      if (draft.tipo === 'headcount') draft.meses[index].valor = roundMoney((draft.meses[index].hc || 0) * (draft.meses[index].unitario || 0));
-      if (resultEl) resultEl.textContent = monthResultText(index);
-      renderPreview();
+      const result = h('div', { class: 'month-result', text: `= ${formatMoney(month.valor)}` });
+      const update = () => {
+        month.valor = monthCost(month, draft);
+        result.textContent = `= ${formatMoney(month.valor)}`;
+        renderPreview();
+      };
+      wrap.appendChild(h(
+        'div',
+        { class: 'month-card' },
+        h('div', { class: 'month-label' }, h('span', { text: label }), draft.tipo === ITEM_TYPES.HOURLY && h('span', { class: 'month-unit', text: 'h × R$/h' })),
+        h(
+          'div',
+          { class: 'month-hc' },
+          numberInput({
+            value: month.hc, key: `${index}:hc`, money: false, label: `${meta.qtyLabel} de ${MONTHS_LONG[index]}`, onValue: (value) => { month.hc = value; update(); },
+          }),
+          h('span', { text: '×' }),
+          numberInput({
+            value: month.unitario, key: `${index}:unit`, label: `${meta.unitLabel} de ${MONTHS_LONG[index]}`, onValue: (value) => { month.unitario = value; update(); },
+          }),
+        ),
+        result,
+      ));
     });
-    input.addEventListener('blur', () => {
-      if (!invalid.has(key)) input.value = field === 'hc' ? formatQuantity(draft.meses[index].hc) : toInputValue(draft.meses[index][field]);
-    });
-    return input;
+    return wrap;
   };
 
   /**
-   * Grade dos 12 meses.
+   * Grade da progressão: uma linha por mês, uma coluna de quantidade por progressão.
+   * @returns {HTMLElement} Tabela.
+   */
+  const renderProgressionGrid = () => {
+    const calc = progression();
+    const costCells = [];
+    const sumCells = calc.progressoes.map(() => h('td', { class: 'num' }));
+    const totalCell = h('td', { class: 'num prog-cost' });
+    const refreshTotals = () => {
+      sumCells.forEach((cell, driverIndex) => {
+        cell.textContent = formatQuantity(roundMoney(draft.meses.reduce((sum, month) => sum + (month.qtd[driverIndex] || 0), 0)));
+      });
+      totalCell.textContent = formatMoney(itemYearTotal(draft));
+    };
+    const body = h('tbody', {}, MONTHS_SHORT.map((label, index) => {
+      const month = draft.meses[index];
+      const cost = h('td', { class: 'num prog-cost', text: formatMoney(month.valor) });
+      costCells.push(cost);
+      return h(
+        'tr',
+        {},
+        h('th', { scope: 'row', text: label }),
+        calc.progressoes.map((driver, driverIndex) => h('td', {}, numberInput({
+          value: month.qtd[driverIndex],
+          key: `${index}:q${driverIndex}`,
+          money: false,
+          className: 'input-qty',
+          label: `Quantidade de ${driverName(driver, driverIndex)} em ${MONTHS_LONG[index]}`,
+          onValue: (value) => {
+            month.qtd[driverIndex] = value;
+            month.valor = monthCost(month, draft);
+            cost.textContent = formatMoney(month.valor);
+            refreshTotals();
+            renderPreview();
+          },
+        }))),
+        cost,
+      );
+    }));
+    refreshTotals();
+    return h(
+      'div',
+      { class: 'prog-grid-wrap' },
+      h(
+        'table',
+        { class: 'prog-grid' },
+        h('thead', {}, h(
+          'tr',
+          {},
+          h('th', { scope: 'col', text: 'Mês' }),
+          calc.progressoes.map((driver, driverIndex) => h(
+            'th',
+            { scope: 'col' },
+            h('span', { class: 'driver-th-name', dataset: { driver: driverIndex }, text: driverName(driver, driverIndex) }),
+            h('small', { text: `${formatMoney(driver.unitario)}/un.` }),
+          )),
+          h('th', { scope: 'col' }, 'Custo do mês', h('small', { text: `base ${formatMoney(calc.base)}` })),
+        )),
+        body,
+        h('tfoot', {}, h('tr', {}, h('th', { scope: 'row', text: 'Ano' }), sumCells, totalCell)),
+      ),
+      calc.progressoes.length === 0 && h('p', { class: 'field-hint prog-empty', text: 'Sem progressões, o custo de cada mês é só o valor base. Adicione uma progressão acima para informar quantidades por mês.' }),
+    );
+  };
+
+  /**
+   * Grade dos 12 meses conforme o tipo.
    * @returns {void}
    */
   function renderGrid() {
-    invalid.clear();
-    clear(grid);
-    MONTHS_SHORT.forEach((label, index) => {
-      if (draft.tipo === 'headcount') {
-        const result = h('div', { class: 'month-result', text: monthResultText(index) });
-        grid.appendChild(h(
-          'div',
-          { class: 'month-card' },
-          h('div', { class: 'month-label' }, h('span', { text: label })),
-          h('div', { class: 'month-hc' }, boundInput(index, 'hc', result), h('span', { text: '×' }), boundInput(index, 'unitario', result)),
-          result,
-        ));
-      } else {
-        grid.appendChild(h(
-          'div',
-          { class: 'month-card' },
-          h('div', { class: 'month-label' }, h('span', { text: label })),
-          boundInput(index, 'valor'),
-        ));
-      }
-    });
+    [...invalid].filter((key) => /^\d+:/.test(key)).forEach((key) => invalid.delete(key));
+    clear(grid).appendChild(draft.tipo === ITEM_TYPES.PROGRESSION ? renderProgressionGrid() : renderCardsGrid());
   }
 
   /**
-   * Aplica uma transformação a todos/alguns meses e re-renderiza.
-   * @param {function(import('../core/types.js').MonthEntry, number): import('../core/types.js').MonthEntry} fn Transformação.
+   * Aplica uma transformação aos meses e re-renderiza.
+   * @param {function(MonthEntry, number): MonthEntry} fn Transformação.
    * @returns {void}
    */
   const applyToMonths = (fn) => {
     draft.meses = draft.meses.map((month, index) => {
-      const next = fn({ ...month }, index);
-      if (draft.tipo === 'headcount') next.valor = roundMoney((next.hc || 0) * (next.unitario || 0));
+      const next = fn({ ...month, qtd: month.qtd ? [...month.qtd] : null }, index);
+      next.valor = monthCost(next, draft);
       return next;
     });
     renderGrid();
     renderPreview();
   };
 
+  // ─── Parâmetros do cálculo ──────────────────────────────
+
   /**
-   * Ferramentas de preenchimento rápido.
+   * Parâmetros do item (valor atual da hora; base e progressões).
+   * @param {?number} [focusDriver] Progressão cujo nome recebe o foco após renderizar.
    * @returns {void}
    */
-  function renderTools() {
-    clear(tools);
-    const isHc = draft.tipo === 'headcount';
+  function renderParams(focusDriver = null) {
+    [...invalid].filter((key) => key.startsWith('param:')).forEach((key) => invalid.delete(key));
+    clear(params);
+    params.hidden = !(draft.tipo === ITEM_TYPES.HOURLY || draft.tipo === ITEM_TYPES.PROGRESSION);
+    if (draft.tipo === ITEM_TYPES.HOURLY) {
+      const calc = /** @type {HourlyCalc} */ (draft.calculo);
+      params.append(h(
+        'label',
+        { class: 'field params-field' },
+        h('span', { class: 'field-label', text: 'Valor da hora atual (R$) · opcional' }),
+        numberInput({
+          value: calc.valorAtual,
+          key: 'param:valorAtual',
+          label: 'Valor da hora atual',
+          allowEmpty: true,
+          placeholder: 'Ex.: 30,00',
+          onValue: (value) => { calc.valorAtual = value; renderPreview(); },
+        }),
+        h('span', { class: 'field-hint', text: 'Referência para mostrar o impacto do reajuste. O orçamento usa o valor da hora de cada mês, abaixo.' }),
+      ));
+      return;
+    }
+    if (draft.tipo !== ITEM_TYPES.PROGRESSION) return;
+
+    const calc = progression();
+    const afterCalcChange = () => {
+      recomputeMonths(draft);
+      renderGrid();
+      renderPreview();
+    };
+    const driverRows = calc.progressoes.map((driver, index) => {
+      const nameField = /** @type {HTMLInputElement} */ (h('input', {
+        class: 'input driver-name',
+        maxlength: CALC_LIMITS.DRIVER_NAME,
+        value: driver.nome,
+        placeholder: 'Ex.: Profissional adicional',
+        'aria-label': `Nome da progressão ${index + 1}`,
+      }));
+      // Atualiza os rótulos da tabela e das ferramentas no lugar (sem re-renderizar e perder o foco).
+      nameField.addEventListener('input', () => {
+        driver.nome = nameField.value;
+        nameField.classList.remove('is-invalid');
+        const label = driverName(driver, index);
+        grid.querySelectorAll(`.driver-th-name[data-driver="${index}"]`).forEach((el) => { el.textContent = label; });
+        tools.querySelectorAll(`option[data-driver="${index}"]`).forEach((el) => { el.textContent = label; });
+      });
+      return h(
+        'div',
+        { class: 'driver-row' },
+        nameField,
+        h('span', { class: 'driver-sep', text: '+ R$' }),
+        numberInput({
+          value: driver.unitario,
+          key: `param:unit${index}`,
+          className: 'driver-unit',
+          label: `Valor por unidade de ${driverName(driver, index)}`,
+          onValue: (value) => { driver.unitario = value; afterCalcChange(); },
+        }),
+        h('span', { class: 'driver-sep', text: 'por unidade' }),
+        h('button', {
+          type: 'button',
+          class: 'icon-btn',
+          title: 'Remover progressão',
+          'aria-label': `Remover ${driverName(driver, index)}`,
+          onClick: () => {
+            calc.progressoes.splice(index, 1);
+            draft.meses.forEach((month) => month.qtd.splice(index, 1));
+            afterCalcChange();
+            renderParams();
+            renderTools(); // eslint-disable-line no-use-before-define
+          },
+        }, icon('trash')),
+      );
+    });
+
+    const full = calc.progressoes.length >= CALC_LIMITS.MAX_DRIVERS;
+    params.append(
+      h(
+        'label',
+        { class: 'field params-field' },
+        h('span', { class: 'field-label', text: 'Valor base (R$ por mês)' }),
+        numberInput({
+          value: calc.base, key: 'param:base', label: 'Valor base mensal', onValue: (value) => { calc.base = value; afterCalcChange(); },
+        }),
+        h('span', { class: 'field-hint', text: 'Ex.: mensalidade do plano. Entra em todos os meses.' }),
+      ),
+      h(
+        'div',
+        { class: 'field' },
+        h('span', { class: 'field-label', text: 'Progressões' }),
+        h('span', { class: 'field-hint', text: 'Valor somado por unidade adicional. Uma progressão (+X por unidade) ou várias (+X e +Y). A quantidade de cada mês vai na tabela abaixo.' }),
+        h('div', { class: 'driver-list' }, driverRows),
+        h('button', {
+          type: 'button',
+          class: 'btn btn-secondary btn-sm add-driver',
+          disabled: full,
+          title: full ? `Máximo de ${CALC_LIMITS.MAX_DRIVERS} progressões` : 'Adicionar progressão',
+          onClick: () => {
+            calc.progressoes.push({ nome: '', unitario: 0 });
+            draft.meses.forEach((month) => month.qtd.push(0));
+            afterCalcChange();
+            renderParams(calc.progressoes.length - 1);
+            renderTools(); // eslint-disable-line no-use-before-define
+          },
+        }, icon('plus'), 'Adicionar progressão'),
+      ),
+    );
+    if (focusDriver !== null) {
+      const target = /** @type {?HTMLInputElement} */ (params.querySelectorAll('.driver-name')[focusDriver]);
+      if (target) target.focus();
+    }
+  }
+
+  // ─── Preenchimento rápido ───────────────────────────────
+
+  /**
+   * Ferramentas para valor fixo e tipos por unidade.
+   * @returns {void}
+   */
+  const renderUnitTools = () => {
+    const unitPriced = isUnitPriced(draft.tipo);
+    const meta = TYPE_META[draft.tipo];
     const first = draft.meses[0];
     const valueInput = /** @type {HTMLInputElement} */ (h('input', {
-      class: 'input input-money', inputmode: 'decimal', 'aria-label': isHc ? 'Valor unitário base' : 'Valor base', placeholder: '0,00', value: toInputValue(isHc ? first.unitario : first.valor),
+      class: 'input input-money', inputmode: 'decimal', 'aria-label': unitPriced ? `${meta.unitLabel} base` : 'Valor base', placeholder: '0,00', value: toInputValue(unitPriced ? first.unitario : first.valor),
     }));
-    const hcInput = /** @type {HTMLInputElement} */ (h('input', {
-      class: 'input narrow', inputmode: 'decimal', 'aria-label': 'Headcount base', value: formatQuantity(first.hc || 0),
+    const qtyInput = /** @type {HTMLInputElement} */ (h('input', {
+      class: 'input narrow', inputmode: 'decimal', 'aria-label': unitPriced ? `${meta.qtyLabel} base` : '', value: formatQuantity(first.hc || 0),
     }));
     const onlyMonth = monthSelect(0, 'Mês do lançamento único');
     const pctInput = /** @type {HTMLInputElement} */ (h('input', {
@@ -237,25 +490,25 @@ const openItemDrawer = ({
 
     const readBase = () => {
       const value = parseDecimal(valueInput.value);
-      const hc = isHc ? parseDecimal(hcInput.value) : 0;
-      if (value === null || hc === null) {
+      const qty = unitPriced ? parseDecimal(qtyInput.value) : 0;
+      if (value === null || qty === null) {
         showToast('Informe valores numéricos válidos.', 'error');
         return null;
       }
-      return { value: roundMoney(value), hc: roundMoney(hc) };
+      return { value: roundMoney(value), qty: roundMoney(qty) };
     };
-    const setMonth = (month, base) => (isHc
-      ? { ...month, hc: base.hc, unitario: base.value }
+    const setMonth = (month, base) => (unitPriced
+      ? { ...month, hc: base.qty, unitario: base.value }
       : { ...month, valor: base.value });
-    const zeroMonth = (month) => (isHc ? { ...month, hc: 0, unitario: month.unitario } : { ...month, valor: 0 });
+    const zeroMonth = (month) => (unitPriced ? { ...month, hc: 0 } : { ...month, valor: 0 });
 
     tools.append(
       h('div', { class: 'tools-title' }, icon('sparkle'), 'Preenchimento rápido'),
       h(
         'div',
         { class: 'tools-row' },
-        isHc && hcInput,
-        isHc && h('span', { text: '×' }),
+        unitPriced && qtyInput,
+        unitPriced && h('span', { text: draft.tipo === ITEM_TYPES.HOURLY ? 'h ×' : '×' }),
         valueInput,
         h('button', {
           type: 'button',
@@ -280,7 +533,7 @@ const openItemDrawer = ({
       h(
         'div',
         { class: 'tools-row' },
-        h('span', { text: isHc ? 'Reajustar valor unitário em' : 'Reajustar em' }),
+        h('span', { text: unitPriced ? `Reajustar ${meta.unitLabel.toLowerCase()} em` : 'Reajustar em' }),
         pctInput,
         h('span', { text: '% a partir de' }),
         fromMonth,
@@ -298,7 +551,7 @@ const openItemDrawer = ({
             const start = Number(fromMonth.value);
             applyToMonths((month, index) => {
               if (index < start) return month;
-              return isHc
+              return unitPriced
                 ? { ...month, unitario: roundMoney((month.unitario || 0) * factor) }
                 : { ...month, valor: roundMoney((month.valor || 0) * factor) };
             });
@@ -320,30 +573,142 @@ const openItemDrawer = ({
         }),
       ),
     );
+  };
+
+  /**
+   * Ferramentas da progressão: quantidade fixa ou crescimento mensal por progressão.
+   * @returns {void}
+   */
+  const renderProgressionTools = () => {
+    const calc = progression();
+    tools.append(h('div', { class: 'tools-title' }, icon('sparkle'), 'Preenchimento rápido'));
+    if (calc.progressoes.length === 0) {
+      tools.append(h('div', { class: 'tools-row', text: 'Adicione uma progressão para preencher as quantidades dos meses.' }));
+      return;
+    }
+    const driverSelect = /** @type {HTMLSelectElement} */ (h(
+      'select',
+      { class: 'select', 'aria-label': 'Progressão' },
+      calc.progressoes.map((driver, index) => h('option', { value: String(index), dataset: { driver: index }, text: driverName(driver, index) })),
+    ));
+    const qtyInput = /** @type {HTMLInputElement} */ (h('input', {
+      class: 'input narrow', inputmode: 'decimal', 'aria-label': 'Quantidade em todos os meses', placeholder: '0',
+    }));
+    const startInput = /** @type {HTMLInputElement} */ (h('input', {
+      class: 'input narrow', inputmode: 'decimal', 'aria-label': 'Quantidade inicial', placeholder: '3',
+    }));
+    const stepInput = /** @type {HTMLInputElement} */ (h('input', {
+      class: 'input narrow', inputmode: 'decimal', 'aria-label': 'Aumento por mês', placeholder: '3',
+    }));
+    const fromMonth = monthSelect(0, 'Crescimento a partir do mês');
+
+    /**
+     * Lê números dos campos (mensagem de erro se algum for inválido).
+     * @param {HTMLInputElement[]} inputs Campos.
+     * @returns {?number[]} Valores.
+     */
+    const readNumbers = (inputs) => {
+      const values = inputs.map((input) => parseDecimal(input.value.trim() || '0'));
+      if (values.some((value) => value === null)) {
+        showToast('Informe quantidades numéricas válidas.', 'error');
+        return null;
+      }
+      return values.map(roundMoney);
+    };
+    const setQty = (month, index, value) => {
+      const qtd = [...month.qtd];
+      qtd[index] = Math.max(0, roundMoney(value));
+      return { ...month, qtd };
+    };
+
+    tools.append(
+      h(
+        'div',
+        { class: 'tools-row' },
+        driverSelect,
+        h('span', { text: 'quantidade' }),
+        qtyInput,
+        h('button', {
+          type: 'button',
+          class: 'btn btn-secondary btn-sm',
+          text: 'Aplicar a todos os meses',
+          onClick: () => {
+            const values = readNumbers([qtyInput]);
+            if (!values) return;
+            const driverIndex = Number(driverSelect.value);
+            applyToMonths((month) => setQty(month, driverIndex, values[0]));
+          },
+        }),
+      ),
+      h(
+        'div',
+        { class: 'tools-row' },
+        h('span', { text: 'ou começar em' }),
+        startInput,
+        h('span', { text: 'e somar' }),
+        stepInput,
+        h('span', { text: 'por mês a partir de' }),
+        fromMonth,
+        h('button', {
+          type: 'button',
+          class: 'btn btn-secondary btn-sm',
+          text: 'Aplicar crescimento',
+          title: 'Ex.: começar em 3 e somar 3 por mês → 3, 6, 9… (os meses anteriores ficam zerados)',
+          onClick: () => {
+            const values = readNumbers([startInput, stepInput]);
+            if (!values) return;
+            const [start, step] = values;
+            const driverIndex = Number(driverSelect.value);
+            const from = Number(fromMonth.value);
+            applyToMonths((month, index) => setQty(month, driverIndex, index < from ? 0 : start + step * (index - from)));
+          },
+        }),
+        h('div', { class: 'grow' }),
+        h('button', {
+          type: 'button',
+          class: 'btn btn-ghost btn-sm',
+          text: 'Zerar quantidades',
+          onClick: () => applyToMonths((month) => ({ ...month, qtd: month.qtd.map(() => 0) })),
+        }),
+      ),
+    );
+  };
+
+  /**
+   * Ferramentas de preenchimento rápido conforme o tipo.
+   * @returns {void}
+   */
+  function renderTools() {
+    clear(tools);
+    if (draft.tipo === ITEM_TYPES.PROGRESSION) renderProgressionTools();
+    else renderUnitTools();
   }
 
   /**
-   * Segmentado de tipo.
+   * Segmentado "Como o custo é calculado".
    * @returns {void}
    */
   function renderTypeGroup() {
     clear(typeGroup);
-    [{ id: 'fixo', label: 'Valor fixo' }, { id: 'headcount', label: 'Headcount × valor' }].forEach((type) => {
+    TYPE_ORDER.forEach((typeId) => {
       typeGroup.appendChild(h('button', {
         type: 'button',
-        'aria-pressed': String(draft.tipo === type.id),
-        text: type.label,
+        'aria-pressed': String(draft.tipo === typeId),
+        text: TYPE_META[typeId].label,
         onClick: () => {
-          if (draft.tipo === type.id) return;
-          draft.meses = convertMonths(draft.meses, draft.tipo, /** @type {'fixo'|'headcount'} */ (type.id));
-          draft.tipo = /** @type {'fixo'|'headcount'} */ (type.id);
+          if (draft.tipo === typeId) return;
+          const toProgression = typeId === ITEM_TYPES.PROGRESSION;
+          Object.assign(draft, convertItem(draft, /** @type {ItemType} */ (typeId)));
           renderTypeGroup();
+          renderParams();
           renderTools();
           renderGrid();
           renderPreview();
+          if (toProgression) showToast('Valor base preenchido com o custo de Janeiro. Ajuste a base e adicione as progressões.');
         },
       }));
     });
+    typeHint.textContent = TYPE_META[draft.tipo].hint;
   }
 
   // ─── Estrutura do drawer ────────────────────────────────
@@ -367,20 +732,44 @@ const openItemDrawer = ({
     destroy();
   };
 
-  const handleSave = async () => {
-    draft.nome = nameInput.value.trim();
-    draft.detalhe = detailInput.value.trim();
-    draft.justificativa = justificationInput.value.trim();
+  /**
+   * Validações do lado do cliente (o servidor valida de novo).
+   * @returns {boolean} true se pode salvar.
+   */
+  const validateDraft = () => {
     if (!draft.nome) {
       nameInput.classList.add('is-invalid');
       nameInput.focus();
       showToast('Dê um nome ao item.', 'error');
-      return;
+      return false;
     }
     if (invalid.size > 0) {
       showToast('Corrija os valores destacados em vermelho.', 'error');
-      return;
+      return false;
     }
+    if (draft.tipo === ITEM_TYPES.PROGRESSION) {
+      const unnamed = progression().progressoes.findIndex((driver) => !driver.nome.trim());
+      if (unnamed >= 0) {
+        const field = /** @type {?HTMLInputElement} */ (params.querySelectorAll('.driver-name')[unnamed]);
+        if (field) {
+          field.classList.add('is-invalid');
+          field.focus();
+        }
+        showToast('Dê um nome a cada progressão (ex.: Profissional adicional).', 'error');
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const handleSave = async () => {
+    draft.nome = nameInput.value.trim();
+    draft.detalhe = detailInput.value.trim();
+    draft.justificativa = justificationInput.value.trim();
+    if (draft.tipo === ITEM_TYPES.PROGRESSION) {
+      progression().progressoes.forEach((driver) => { driver.nome = driver.nome.trim(); });
+    }
+    if (!validateDraft()) return;
     saveButton.disabled = true;
     saveButton.textContent = 'Salvando…';
     const ok = await onSave(draft);
@@ -426,8 +815,9 @@ const openItemDrawer = ({
         { class: 'field' },
         h('span', { class: 'field-label', text: 'Como o custo é calculado' }),
         typeGroup,
-        h('span', { class: 'field-hint', text: 'Headcount × valor: informe quantas pessoas/licenças e o valor unitário em cada mês (ex.: Workspace 50,39 × usuários).' }),
+        typeHint,
       ),
+      params,
       tools,
       grid,
       h('label', { class: 'field', for: 'itemJustification' }, h('span', { class: 'field-label', text: 'Justificativa' }), justificationInput, justificationCount),
@@ -461,6 +851,7 @@ const openItemDrawer = ({
   unregister = pushLayer(requestClose);
 
   renderTypeGroup();
+  renderParams();
   renderTools();
   renderGrid();
   renderPreview();
@@ -481,7 +872,7 @@ const openDuplicateDrawer = ({ source, ...options }) => openItemDrawer({
     id: newId(),
     nome: `${source.nome} (cópia)`,
     status: STATUS.PENDING,
-    motivoRecusa: '',
+    motivoDecisao: '',
     decididoPor: '',
     decididoEm: '',
   },

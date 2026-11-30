@@ -3,6 +3,9 @@
  */
 
 import { roundMoney } from './format.js';
+import {
+  ITEM_TYPES, isItemType, monthCost, normalizeCalc, normalizeMonth,
+} from './calc.js';
 
 /** @typedef {import('./types.js').BudgetItem} BudgetItem */
 /** @typedef {import('./types.js').BudgetSnapshot} BudgetSnapshot */
@@ -12,6 +15,7 @@ import { roundMoney } from './format.js';
 
 const MONTH_COUNT = 12;
 const STATUS = Object.freeze({ PENDING: 'pendente', APPROVED: 'aprovado', REJECTED: 'recusado' });
+const STATUS_VALUES = Object.freeze([STATUS.PENDING, STATUS.APPROVED, STATUS.REJECTED]);
 
 /**
  * @typedef {Object} Totals
@@ -36,21 +40,11 @@ const STATUS = Object.freeze({ PENDING: 'pendente', APPROVED: 'aprovado', REJECT
 const zeros = () => new Array(MONTH_COUNT).fill(0);
 
 /**
- * Custo de um mês normalizado (headcount = hc × unitário).
- * @param {MonthEntry} month Mês.
- * @param {'fixo'|'headcount'} type Tipo do item.
- * @returns {number} Custo.
- */
-const monthCost = (month, type) => (type === 'headcount'
-  ? roundMoney((month.hc || 0) * (month.unitario || 0))
-  : roundMoney(month.valor || 0));
-
-/**
  * Valores mensais de um item.
  * @param {BudgetItem} item Item.
  * @returns {number[]} 12 valores.
  */
-const itemMonthValues = (item) => item.meses.map((month) => monthCost(month, item.tipo));
+const itemMonthValues = (item) => item.meses.map((month) => monthCost(month, item));
 
 /**
  * Total anual de um item.
@@ -116,28 +110,51 @@ const itemsOfCategory = (snapshot, categoryId) => snapshot.itens
 const sortedCategories = (snapshot) => [...snapshot.categorias].sort((a, b) => a.ordem - b.ordem);
 
 /**
- * Normaliza meses ao trocar o tipo de um item, preservando o custo.
- * @param {MonthEntry[]} months Meses atuais.
- * @param {'fixo'|'headcount'} from Tipo atual.
- * @param {'fixo'|'headcount'} to Novo tipo.
- * @returns {MonthEntry[]} Meses convertidos.
+ * Texto seguro a partir de qualquer valor ('' para nulo/indefinido).
+ * @param {*} value Valor.
+ * @returns {string} Texto.
  */
-const convertMonths = (months, from, to) => {
-  if (from === to) return months.map((month) => ({ ...month }));
-  if (to === 'headcount') {
-    return months.map((month) => ({ valor: roundMoney(month.valor || 0), hc: 1, unitario: roundMoney(month.valor || 0) }));
-  }
-  return months.map((month) => ({ valor: monthCost(month, from), hc: null, unitario: null }));
+const asText = (value) => (value === null || value === undefined ? '' : String(value));
+
+/**
+ * Item bem formado a partir do servidor, do cache local ou do modo demonstração.
+ * Aceita o formato anterior (`motivoRecusa`, sem `calculo`/`qtd`) para não quebrar caches antigos.
+ * @param {*} raw Item recebido.
+ * @returns {BudgetItem} Item normalizado.
+ */
+const normalizeItem = (raw) => {
+  const tipo = isItemType(raw.tipo) ? raw.tipo : ITEM_TYPES.FIXED;
+  const calculo = normalizeCalc(tipo, raw.calculo);
+  const months = Array.isArray(raw.meses) ? raw.meses : [];
+  return {
+    id: asText(raw.id),
+    categoriaId: asText(raw.categoriaId),
+    nome: asText(raw.nome),
+    detalhe: asText(raw.detalhe),
+    tipo,
+    calculo,
+    ordem: Number(raw.ordem) || 0,
+    justificativa: asText(raw.justificativa),
+    status: STATUS_VALUES.includes(raw.status) ? raw.status : STATUS.PENDING,
+    motivoDecisao: asText(raw.motivoDecisao !== undefined ? raw.motivoDecisao : raw.motivoRecusa),
+    decididoPor: asText(raw.decididoPor),
+    decididoEm: asText(raw.decididoEm),
+    criadoEm: asText(raw.criadoEm),
+    atualizadoEm: asText(raw.atualizadoEm),
+    meses: Array.from({ length: MONTH_COUNT }, (_, index) => normalizeMonth(months[index], tipo, calculo)),
+  };
 };
 
 /**
- * Meses vazios para um tipo.
- * @param {'fixo'|'headcount'} type Tipo.
- * @returns {MonthEntry[]} 12 meses zerados.
+ * Snapshot bem formado (itens normalizados).
+ * @param {*} raw Snapshot recebido.
+ * @returns {BudgetSnapshot} Snapshot.
  */
-const emptyMonths = (type) => Array.from({ length: MONTH_COUNT }, () => (type === 'headcount'
-  ? { valor: 0, hc: 0, unitario: 0 }
-  : { valor: 0, hc: null, unitario: null }));
+const normalizeSnapshot = (raw) => ({
+  ...raw,
+  categorias: Array.isArray(raw.categorias) ? raw.categorias : [],
+  itens: Array.isArray(raw.itens) ? raw.itens.map(normalizeItem) : [],
+});
 
 /**
  * Assinatura de conteúdo para detectar mudanças remotas (inclui edições manuais na planilha).
@@ -162,15 +179,14 @@ export {
   MONTH_COUNT,
   STATUS,
   zeros,
-  monthCost,
   itemMonthValues,
   itemYearTotal,
   sumItems,
   summarize,
   itemsOfCategory,
   sortedCategories,
-  convertMonths,
-  emptyMonths,
+  normalizeItem,
+  normalizeSnapshot,
   snapshotSignature,
   newId,
 };
