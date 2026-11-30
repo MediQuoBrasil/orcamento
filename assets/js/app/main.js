@@ -35,7 +35,7 @@ import createHorizontalScroller from './hscroll.js';
 /** @typedef {import('../core/types.js').DecisionStatus} DecisionStatus */
 
 const STORAGE = Object.freeze({
-  SNAPSHOT: 'orcamento-snapshot-cache-v2',
+  SNAPSHOT: 'orcamento-snapshot-cache-v3',
   VIEW: 'orcamento-view',
 });
 

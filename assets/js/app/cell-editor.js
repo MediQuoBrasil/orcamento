@@ -1,7 +1,7 @@
 /**
  * @fileoverview Popover de edição de um mês, conforme o tipo do item:
- * valor fixo; quantidade × valor unitário (headcount ou horas × valor da hora); ou as quantidades
- * de cada progressão (a base e os valores por unidade são definidos no /admin/).
+ * valor fixo; headcount × valor unitário; as horas semanais de cada profissional (reajuste do
+ * valor/hora); ou as quantidades de cada progressão (valores e parâmetros são definidos no /admin/).
  * Opção de replicar para os meses seguintes.
  */
 
@@ -12,19 +12,20 @@ import {
 import { pushLayer, positionFloating } from '../core/ui.js';
 import { STATUS } from '../core/model.js';
 import {
-  ITEM_TYPES, TYPE_META, isUnitPriced, normalizeMonth,
+  ITEM_TYPES, TYPE_META, isUnitPriced, normalizeMonth, hourlyRateDiff,
 } from '../core/calc.js';
 
 /** @typedef {import('../core/types.js').BudgetItem} BudgetItem */
 /** @typedef {import('../core/types.js').ProgressionCalc} ProgressionCalc */
+/** @typedef {import('../core/types.js').HourlyCalc} HourlyCalc */
 
 /**
  * @typedef {Object} MonthPatch
  * @property {number} index Mês 0–11.
  * @property {number} [valor] Valor (fixo).
- * @property {number} [hc] Headcount ou horas.
- * @property {number} [unitario] Valor unitário ou valor da hora.
- * @property {number[]} [qtd] Quantidades das progressões.
+ * @property {number} [hc] Headcount.
+ * @property {number} [unitario] Valor unitário.
+ * @property {number[]} [qtd] Quantidades das progressões ou horas semanais dos profissionais.
  */
 
 let activeClose = null;
@@ -96,6 +97,28 @@ const buildEditor = (item, monthIndex, uid) => {
         const hc = parseDecimal(qty.input.value);
         const unitario = parseDecimal(unit.input.value);
         return hc === null || unitario === null ? null : { hc: roundMoney(hc), unitario: roundMoney(unitario) };
+      },
+    };
+  }
+  if (item.tipo === ITEM_TYPES.HOURLY) {
+    const calc = /** @type {HourlyCalc} */ (item.calculo);
+    const fields = calc.profissionais.map((person, index) => stepperField(
+      person.nome || `Profissional ${index + 1}`,
+      month.qtd[index],
+      `${uid}-p${index}`,
+      'horas por semana',
+    ));
+    return {
+      body: h(
+        'div',
+        { class: 'prog-editor' },
+        h('div', { class: 'prog-editor-base' }, h('span', { text: 'Valor da hora' }), h('strong', { text: `${formatMoney(calc.valorAtual)} → ${formatMoney(calc.valorNovo)}` })),
+        fields.map((field) => field.wrap),
+      ),
+      sub: `Custo = horas semanais × ${formatQuantity(calc.semanasMes)} semanas × ${formatMoney(hourlyRateDiff(calc))}/h de reajuste`,
+      readValues: () => {
+        const qtd = fields.map((field) => parseDecimal(field.input.value));
+        return qtd.some((value) => value === null) ? null : { qtd: qtd.map(roundMoney) };
       },
     };
   }

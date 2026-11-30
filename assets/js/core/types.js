@@ -11,7 +11,7 @@
  * Como o custo do item é calculado:
  * - `fixo`: valor informado mês a mês;
  * - `headcount`: quantidade (pessoas/licenças) × valor unitário;
- * - `hora`: horas simuladas × valor da hora;
+ * - `hora`: reajuste do valor/hora — horas do mês × (valor novo − valor atual);
  * - `progressao`: valor base mensal + Σ (quantidade × valor unitário) de cada progressão.
  * @typedef {'fixo'|'headcount'|'hora'|'progressao'} ItemType
  */
@@ -19,9 +19,10 @@
 /**
  * @typedef {Object} MonthEntry
  * @property {number} valor Custo final do mês (sempre recalculado nos tipos calculados).
- * @property {?number} hc Quantidade: headcount (headcount) ou horas (hora). null nos demais tipos.
- * @property {?number} unitario Valor unitário (headcount) ou valor da hora (hora). null nos demais tipos.
- * @property {?number[]} qtd Quantidade de cada progressão no mês (progressao). null nos demais tipos.
+ * @property {?number} hc Headcount (headcount) ou horas do mês, calculadas (hora). null nos demais tipos.
+ * @property {?number} unitario Valor unitário (headcount) ou acréscimo por hora, calculado (hora). null nos demais.
+ * @property {?number[]} qtd Quantidade de cada progressão (progressao) ou horas semanais de cada
+ *   profissional (hora) no mês. null nos demais tipos.
  */
 
 /**
@@ -31,9 +32,17 @@
  */
 
 /**
- * Parâmetros do item que não variam por mês.
+ * @typedef {Object} HourlyProfessional
+ * @property {string} nome Ex.: "Thamyres".
+ */
+
+/**
+ * Parâmetros do reajuste do valor/hora (não variam por mês).
  * @typedef {Object} HourlyCalc
- * @property {?number} valorAtual Valor da hora vigente hoje (referência para comparar o reajuste).
+ * @property {number} valorAtual Valor da hora vigente hoje (ex.: 30).
+ * @property {number} valorNovo Valor da hora após o reajuste (ex.: 35).
+ * @property {number} semanasMes Semanas por mês para converter horas semanais em horas do mês (ex.: 4).
+ * @property {HourlyProfessional[]} profissionais Profissionais (horas semanais por mês em `meses[].qtd`).
  */
 
 /**

@@ -12,7 +12,7 @@ import { resetDemoDb } from '../core/mock-backend.js';
 import {
   itemsOfCategory, itemYearTotal, newId, normalizeSnapshot,
 } from '../core/model.js';
-import { ITEM_TYPES, isUnitPriced } from '../core/calc.js';
+import { isUnitPriced, usesQuantities } from '../core/calc.js';
 import { formatMoney } from '../core/format.js';
 import { getStoredKey, storeKey, showGate } from './auth-gate.js';
 import renderBuilder from './builder.js';
@@ -189,7 +189,7 @@ const createCategory = async (nome) => {
  */
 const monthPayload = (month, type) => {
   if (isUnitPriced(type)) return { hc: month.hc || 0, unitario: month.unitario || 0 };
-  if (type === ITEM_TYPES.PROGRESSION) return { qtd: (month.qtd || []).map((value) => value || 0) };
+  if (usesQuantities(type)) return { qtd: (month.qtd || []).map((value) => value || 0) };
   return { valor: month.valor || 0 };
 };
 

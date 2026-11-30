@@ -189,7 +189,6 @@
 
 /* ─── Tipos de cálculo (drawer) ─────────────────────────── */
 .type-segmented { flex-wrap: wrap; }
-.month-unit { font-size: 0.62rem; letter-spacing: 0.04em; text-transform: none; color: var(--color-text-dim); }
 
 .calc-params {
   display: flex; flex-direction: column; gap: 0.25rem;
@@ -218,6 +217,11 @@
 .prog-grid .prog-cost { font-weight: 700; color: var(--color-text); }
 .prog-grid tfoot th, .prog-grid tfoot td { border-bottom: 0; background: var(--color-surface-2); font-weight: 700; }
 .prog-empty { padding: 0.6rem 0.75rem; }
+/* Reajuste do valor/hora: valor atual, valor novo e semanas lado a lado; horas semanais por profissional */
+.hourly-rates { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.calc-params .hourly-rates .params-field .input { max-width: none; }
+.prog-grid .input-hours { width: 54px; }
+@media (max-width: 860px) { .hourly-rates { grid-template-columns: 1fr; } }
 
 /* Admin: aviso de itens sem justificativa (só aqui, não na página principal) */
 .summary-stat.is-warn strong { color: var(--status-warn-text); }

@@ -1,19 +1,19 @@
 /**
  * @fileoverview Drawer de criação/edição de item: dados, como o custo é calculado (valor fixo,
- * headcount × valor, valor/hora × horas ou base + progressão), parâmetros do cálculo, 12 meses,
+ * headcount × valor, reajuste do valor/hora ou base + progressão), parâmetros do cálculo, 12 meses,
  * ferramentas de preenchimento rápido, prévia anual e justificativa.
  */
 
 import { h, clear, icon } from '../core/dom.js';
 import {
-  MONTHS_SHORT, MONTHS_LONG, formatMoney, formatQuantity, parseDecimal, toInputValue, roundMoney,
+  MONTHS_SHORT, MONTHS_LONG, formatMoney, formatDecimal, formatQuantity, parseDecimal, toInputValue, roundMoney,
 } from '../core/format.js';
 import {
   itemMonthValues, itemYearTotal, sortedCategories, newId, STATUS,
 } from '../core/model.js';
 import {
-  ITEM_TYPES, TYPE_META, TYPE_ORDER, CALC_LIMITS, isUnitPriced, convertItem, emptyMonths,
-  recomputeMonths, monthCost, hourlyTotals, simulateHourly,
+  ITEM_TYPES, TYPE_META, TYPE_ORDER, CALC_LIMITS, isUnitPriced, convertItem, emptyMonths, normalizeMonth,
+  recomputeMonths, monthCost, hourlyTotals, hourlyRateDiff, weeklyHours,
 } from '../core/calc.js';
 import { sparkBars } from '../core/charts.js';
 import { pushLayer, confirmDialog, showToast } from '../core/ui.js';
@@ -82,6 +82,14 @@ const monthSelect = (selected, label) => /** @type {HTMLSelectElement} */ (h(
 const driverName = (driver, index) => driver.nome.trim() || `Progressão ${index + 1}`;
 
 /**
+ * Nome exibido de um profissional (reajuste do valor/hora).
+ * @param {{nome: string}} person Profissional.
+ * @param {number} index Posição.
+ * @returns {string} Nome.
+ */
+const personName = (person, index) => person.nome.trim() || `Profissional ${index + 1}`;
+
+/**
  * Abre o drawer do item.
  * @param {DrawerOptions} options Opções.
  * @returns {void}
@@ -97,6 +105,7 @@ const openItemDrawer = ({
   const categories = sortedCategories(snapshot);
   const colorOf = () => (categories.find((category) => category.id === draft.categoriaId) || { cor: 1 }).cor;
   const progression = () => /** @type {ProgressionCalc} */ (draft.calculo);
+  const hourly = () => /** @type {HourlyCalc} */ (draft.calculo);
 
   // ─── Campos básicos ─────────────────────────────────────
   const nameInput = /** @type {HTMLInputElement} */ (h('input', {
@@ -133,11 +142,11 @@ const openItemDrawer = ({
   /**
    * Input numérico pt-BR validado ao digitar (inválido fica vermelho e bloqueia o salvar).
    * @param {{value: ?number, key: string, label: string, onValue: function(?number): void,
-   *   money?: boolean, allowEmpty?: boolean, className?: string, placeholder?: string}} props Props.
+   *   money?: boolean, className?: string, placeholder?: string}} props Props.
    * @returns {HTMLInputElement} Input.
    */
   const numberInput = ({
-    value, key, label, onValue, money = true, allowEmpty = false, className = '', placeholder = '',
+    value, key, label, onValue, money = true, className = '', placeholder = '',
   }) => {
     const format = (number) => {
       if (number === null) return '';
@@ -155,7 +164,7 @@ const openItemDrawer = ({
     input.addEventListener('input', () => {
       const raw = input.value.trim();
       let parsed = parseDecimal(raw);
-      if (raw === '') parsed = allowEmpty ? null : 0;
+      if (raw === '') parsed = 0;
       else if (parsed === null) {
         invalid.add(key);
         input.classList.add('is-invalid');
@@ -181,12 +190,8 @@ const openItemDrawer = ({
     let sub = `${activeMonths} ${activeMonths === 1 ? 'mês' : 'meses'} com custo · média ${formatMoney(total / 12)}/mês`;
     if (draft.tipo === ITEM_TYPES.HOURLY) {
       const totals = hourlyTotals(draft);
-      const { valorAtual } = /** @type {HourlyCalc} */ (draft.calculo);
-      sub = `${formatQuantity(totals.hours)} h no ano · média ${formatMoney(total / 12)}/mês`;
-      if (valorAtual !== null) {
-        const impact = roundMoney(total - simulateHourly(draft, valorAtual));
-        sub += ` · ${impact >= 0 ? '+' : '−'}${formatMoney(Math.abs(impact))} vs. valor atual`;
-      }
+      const calc = hourly();
+      sub = `${formatQuantity(totals.hours)} h no ano × ${formatMoney(hourlyRateDiff(calc))}/h de reajuste (${formatMoney(calc.valorAtual)} → ${formatMoney(calc.valorNovo)}) · média ${formatMoney(total / 12)}/mês`;
     } else if (draft.tipo === ITEM_TYPES.PROGRESSION) {
       const baseYear = roundMoney(progression().base * 12);
       sub = `Base ${formatMoney(baseYear)}/ano + progressões ${formatMoney(roundMoney(total - baseYear))}/ano`;
@@ -238,7 +243,7 @@ const openItemDrawer = ({
       wrap.appendChild(h(
         'div',
         { class: 'month-card' },
-        h('div', { class: 'month-label' }, h('span', { text: label }), draft.tipo === ITEM_TYPES.HOURLY && h('span', { class: 'month-unit', text: 'h × R$/h' })),
+        h('div', { class: 'month-label' }, h('span', { text: label })),
         h(
           'div',
           { class: 'month-hc' },
@@ -323,12 +328,92 @@ const openItemDrawer = ({
   };
 
   /**
+   * Grade do reajuste do valor/hora: uma linha por mês, uma coluna de horas semanais por profissional.
+   * @returns {HTMLElement} Tabela.
+   */
+  const renderHourlyGrid = () => {
+    const calc = hourly();
+    const yearHours = calc.profissionais.map(() => h('td', { class: 'num' }));
+    const yearMonthHours = h('td', { class: 'num' });
+    const totalCell = h('td', { class: 'num prog-cost' });
+    const refreshTotals = () => {
+      yearHours.forEach((cell, personIndex) => {
+        const hours = draft.meses.reduce((sum, month) => sum + (month.qtd[personIndex] || 0) * calc.semanasMes, 0);
+        cell.textContent = `${formatQuantity(roundMoney(hours))} h`;
+      });
+      yearMonthHours.textContent = `${formatQuantity(roundMoney(draft.meses.reduce((sum, month) => sum + (month.hc || 0), 0)))} h`;
+      totalCell.textContent = formatDecimal(itemYearTotal(draft));
+    };
+    const body = h('tbody', {}, MONTHS_SHORT.map((label, index) => {
+      const monthHours = h('td', { class: 'num' });
+      const cost = h('td', { class: 'num prog-cost' });
+      const paint = () => {
+        const month = draft.meses[index];
+        monthHours.textContent = `${formatQuantity(month.hc)} h`;
+        monthHours.title = `${formatQuantity(weeklyHours(month.qtd))} h/semana × ${formatQuantity(calc.semanasMes)} semanas`;
+        cost.textContent = formatDecimal(month.valor);
+      };
+      paint();
+      return h(
+        'tr',
+        {},
+        h('th', { scope: 'row', text: label }),
+        calc.profissionais.map((person, personIndex) => h('td', {}, numberInput({
+          value: draft.meses[index].qtd[personIndex],
+          key: `${index}:p${personIndex}`,
+          money: false,
+          className: 'input-qty input-hours',
+          label: `Horas semanais de ${personName(person, personIndex)} em ${MONTHS_LONG[index]}`,
+          onValue: (value) => {
+            const qtd = [...draft.meses[index].qtd];
+            qtd[personIndex] = value;
+            draft.meses[index] = normalizeMonth({ qtd }, draft.tipo, calc);
+            paint();
+            refreshTotals();
+            renderPreview();
+          },
+        }))),
+        monthHours,
+        cost,
+      );
+    }));
+    refreshTotals();
+    return h(
+      'div',
+      { class: 'prog-grid-wrap' },
+      h(
+        'table',
+        { class: 'prog-grid' },
+        h('thead', {}, h(
+          'tr',
+          {},
+          h('th', { scope: 'col', text: 'Mês' }),
+          calc.profissionais.map((person, personIndex) => h(
+            'th',
+            { scope: 'col' },
+            h('span', { class: 'driver-th-name', dataset: { person: personIndex }, text: personName(person, personIndex) }),
+            h('small', { text: 'h/semana' }),
+          )),
+          h('th', { scope: 'col' }, 'Horas no mês', h('small', { text: `Σ h/sem × ${formatQuantity(calc.semanasMes)}` })),
+          h('th', { scope: 'col' }, 'Custo (R$)', h('small', { text: `× ${formatMoney(hourlyRateDiff(calc))}/h` })),
+        )),
+        body,
+        h('tfoot', {}, h('tr', {}, h('th', { scope: 'row', text: 'Ano' }), yearHours, yearMonthHours, totalCell)),
+      ),
+      calc.profissionais.length === 0 && h('p', { class: 'field-hint prog-empty', text: 'Adicione os profissionais acima para informar as horas semanais de cada um.' }),
+    );
+  };
+
+  /**
    * Grade dos 12 meses conforme o tipo.
    * @returns {void}
    */
   function renderGrid() {
     [...invalid].filter((key) => /^\d+:/.test(key)).forEach((key) => invalid.delete(key));
-    clear(grid).appendChild(draft.tipo === ITEM_TYPES.PROGRESSION ? renderProgressionGrid() : renderCardsGrid());
+    let content = renderCardsGrid;
+    if (draft.tipo === ITEM_TYPES.PROGRESSION) content = renderProgressionGrid;
+    if (draft.tipo === ITEM_TYPES.HOURLY) content = renderHourlyGrid;
+    clear(grid).appendChild(content());
   }
 
   /**
@@ -339,6 +424,7 @@ const openItemDrawer = ({
   const applyToMonths = (fn) => {
     draft.meses = draft.meses.map((month, index) => {
       const next = fn({ ...month, qtd: month.qtd ? [...month.qtd] : null }, index);
+      if (draft.tipo === ITEM_TYPES.HOURLY) return normalizeMonth(next, draft.tipo, draft.calculo);
       next.valor = monthCost(next, draft);
       return next;
     });
@@ -349,8 +435,127 @@ const openItemDrawer = ({
   // ─── Parâmetros do cálculo ──────────────────────────────
 
   /**
-   * Parâmetros do item (valor atual da hora; base e progressões).
-   * @param {?number} [focusDriver] Progressão cujo nome recebe o foco após renderizar.
+   * Parâmetros do reajuste do valor/hora: valores atual e novo, semanas por mês e profissionais.
+   * @param {?number} focusPerson Profissional cujo nome recebe o foco após renderizar.
+   * @returns {void}
+   */
+  const renderHourlyParams = (focusPerson) => {
+    const calc = hourly();
+    const afterCalcChange = () => {
+      recomputeMonths(draft);
+      renderGrid();
+      renderPreview();
+    };
+    const personRows = calc.profissionais.map((person, index) => {
+      const nameField = /** @type {HTMLInputElement} */ (h('input', {
+        class: 'input driver-name person-name',
+        maxlength: CALC_LIMITS.DRIVER_NAME,
+        value: person.nome,
+        placeholder: 'Ex.: Thamyres',
+        'aria-label': `Nome do profissional ${index + 1}`,
+      }));
+      // Atualiza os rótulos da tabela e das ferramentas no lugar (sem re-renderizar e perder o foco).
+      nameField.addEventListener('input', () => {
+        person.nome = nameField.value;
+        nameField.classList.remove('is-invalid');
+        const label = personName(person, index);
+        grid.querySelectorAll(`.driver-th-name[data-person="${index}"]`).forEach((el) => { el.textContent = label; });
+        tools.querySelectorAll(`option[data-person="${index}"]`).forEach((el) => { el.textContent = label; });
+      });
+      return h(
+        'div',
+        { class: 'driver-row' },
+        nameField,
+        h('button', {
+          type: 'button',
+          class: 'icon-btn',
+          title: 'Remover profissional',
+          'aria-label': `Remover ${personName(person, index)}`,
+          onClick: () => {
+            calc.profissionais.splice(index, 1);
+            draft.meses.forEach((month) => month.qtd.splice(index, 1));
+            afterCalcChange();
+            renderParams(); // eslint-disable-line no-use-before-define
+            renderTools(); // eslint-disable-line no-use-before-define
+          },
+        }, icon('trash')),
+      );
+    });
+    const full = calc.profissionais.length >= CALC_LIMITS.MAX_PROFESSIONALS;
+    const weeksInput = numberInput({
+      value: calc.semanasMes,
+      key: 'param:semanasMes',
+      money: false,
+      label: 'Semanas por mês',
+      onValue: (value) => {
+        const valid = value >= CALC_LIMITS.MIN_WEEKS && value <= CALC_LIMITS.MAX_WEEKS;
+        weeksInput.classList.toggle('is-invalid', !valid);
+        if (!valid) {
+          invalid.add('param:semanasMes');
+          return;
+        }
+        calc.semanasMes = value;
+        afterCalcChange();
+      },
+    });
+    params.append(
+      h(
+        'div',
+        { class: 'form-row hourly-rates' },
+        h(
+          'label',
+          { class: 'field params-field' },
+          h('span', { class: 'field-label', text: 'Valor atual da hora (R$)' }),
+          numberInput({
+            value: calc.valorAtual, key: 'param:valorAtual', label: 'Valor atual da hora', placeholder: 'Ex.: 30,00', onValue: (value) => { calc.valorAtual = value; afterCalcChange(); },
+          }),
+        ),
+        h(
+          'label',
+          { class: 'field params-field' },
+          h('span', { class: 'field-label', text: 'Valor novo da hora (R$)' }),
+          numberInput({
+            value: calc.valorNovo, key: 'param:valorNovo', label: 'Valor novo da hora', placeholder: 'Ex.: 35,00', onValue: (value) => { calc.valorNovo = value; afterCalcChange(); },
+          }),
+        ),
+        h(
+          'label',
+          { class: 'field params-field' },
+          h('span', { class: 'field-label', text: 'Semanas por mês' }),
+          weeksInput,
+        ),
+      ),
+      h('span', { class: 'field-hint', text: 'O orçamento considera só a diferença: horas do mês × (valor novo − valor atual). Horas do mês = horas semanais × semanas por mês.' }),
+      h(
+        'div',
+        { class: 'field' },
+        h('span', { class: 'field-label', text: 'Profissionais' }),
+        h('span', { class: 'field-hint', text: 'As horas semanais de cada profissional, mês a mês, vão na tabela abaixo. Se alguém aumentar as horas durante o ano, altere a partir do mês da mudança.' }),
+        h('div', { class: 'driver-list' }, personRows),
+        h('button', {
+          type: 'button',
+          class: 'btn btn-secondary btn-sm add-driver',
+          disabled: full,
+          title: full ? `Máximo de ${CALC_LIMITS.MAX_PROFESSIONALS} profissionais` : 'Adicionar profissional',
+          onClick: () => {
+            calc.profissionais.push({ nome: '' });
+            draft.meses.forEach((month) => month.qtd.push(0));
+            afterCalcChange();
+            renderParams(calc.profissionais.length - 1); // eslint-disable-line no-use-before-define
+            renderTools(); // eslint-disable-line no-use-before-define
+          },
+        }, icon('plus'), 'Adicionar profissional'),
+      ),
+    );
+    if (focusPerson !== null) {
+      const target = /** @type {?HTMLInputElement} */ (params.querySelectorAll('.person-name')[focusPerson]);
+      if (target) target.focus();
+    }
+  };
+
+  /**
+   * Parâmetros do item (reajuste do valor/hora; base e progressões).
+   * @param {?number} [focusDriver] Progressão ou profissional cujo nome recebe o foco após renderizar.
    * @returns {void}
    */
   function renderParams(focusDriver = null) {
@@ -358,21 +563,7 @@ const openItemDrawer = ({
     clear(params);
     params.hidden = !(draft.tipo === ITEM_TYPES.HOURLY || draft.tipo === ITEM_TYPES.PROGRESSION);
     if (draft.tipo === ITEM_TYPES.HOURLY) {
-      const calc = /** @type {HourlyCalc} */ (draft.calculo);
-      params.append(h(
-        'label',
-        { class: 'field params-field' },
-        h('span', { class: 'field-label', text: 'Valor da hora atual (R$) · opcional' }),
-        numberInput({
-          value: calc.valorAtual,
-          key: 'param:valorAtual',
-          label: 'Valor da hora atual',
-          allowEmpty: true,
-          placeholder: 'Ex.: 30,00',
-          onValue: (value) => { calc.valorAtual = value; renderPreview(); },
-        }),
-        h('span', { class: 'field-hint', text: 'Referência para mostrar o impacto do reajuste. O orçamento usa o valor da hora de cada mês, abaixo.' }),
-      ));
+      renderHourlyParams(focusDriver);
       return;
     }
     if (draft.tipo !== ITEM_TYPES.PROGRESSION) return;
@@ -508,7 +699,7 @@ const openItemDrawer = ({
         'div',
         { class: 'tools-row' },
         unitPriced && qtyInput,
-        unitPriced && h('span', { text: draft.tipo === ITEM_TYPES.HOURLY ? 'h ×' : '×' }),
+        unitPriced && h('span', { text: '×' }),
         valueInput,
         h('button', {
           type: 'button',
@@ -675,12 +866,74 @@ const openItemDrawer = ({
   };
 
   /**
+   * Ferramentas do reajuste do valor/hora: horas semanais de um profissional a partir de um mês.
+   * @returns {void}
+   */
+  const renderHourlyTools = () => {
+    const calc = hourly();
+    tools.append(h('div', { class: 'tools-title' }, icon('sparkle'), 'Preenchimento rápido'));
+    if (calc.profissionais.length === 0) {
+      tools.append(h('div', { class: 'tools-row', text: 'Adicione um profissional para preencher as horas semanais.' }));
+      return;
+    }
+    const personSelect = /** @type {HTMLSelectElement} */ (h(
+      'select',
+      { class: 'select', 'aria-label': 'Profissional' },
+      calc.profissionais.map((person, index) => h('option', { value: String(index), dataset: { person: index }, text: personName(person, index) })),
+    ));
+    const hoursInput = /** @type {HTMLInputElement} */ (h('input', {
+      class: 'input narrow', inputmode: 'decimal', 'aria-label': 'Horas semanais', placeholder: '37',
+    }));
+    const fromMonth = monthSelect(0, 'A partir do mês');
+    tools.append(
+      h(
+        'div',
+        { class: 'tools-row' },
+        personSelect,
+        hoursInput,
+        h('span', { text: 'h/semana a partir de' }),
+        fromMonth,
+        h('button', {
+          type: 'button',
+          class: 'btn btn-secondary btn-sm',
+          text: 'Aplicar',
+          title: 'Define as horas semanais do profissional do mês escolhido até Dezembro (os meses anteriores não mudam)',
+          onClick: () => {
+            const hours = parseDecimal(hoursInput.value.trim());
+            if (hours === null || hours < 0 || hours > CALC_LIMITS.MAX_WEEKLY_HOURS) {
+              showToast(`Informe as horas semanais (0 a ${CALC_LIMITS.MAX_WEEKLY_HOURS}).`, 'error');
+              return;
+            }
+            const personIndex = Number(personSelect.value);
+            const start = Number(fromMonth.value);
+            applyToMonths((month, index) => {
+              if (index < start) return month;
+              const qtd = [...month.qtd];
+              qtd[personIndex] = roundMoney(hours);
+              return { ...month, qtd };
+            });
+            showToast(`${personName(calc.profissionais[personIndex], personIndex)}: ${formatQuantity(roundMoney(hours))} h/semana a partir de ${MONTHS_LONG[start]}.`, 'success');
+          },
+        }),
+        h('div', { class: 'grow' }),
+        h('button', {
+          type: 'button',
+          class: 'btn btn-ghost btn-sm',
+          text: 'Zerar horas',
+          onClick: () => applyToMonths((month) => ({ ...month, qtd: month.qtd.map(() => 0) })),
+        }),
+      ),
+    );
+  };
+
+  /**
    * Ferramentas de preenchimento rápido conforme o tipo.
    * @returns {void}
    */
   function renderTools() {
     clear(tools);
     if (draft.tipo === ITEM_TYPES.PROGRESSION) renderProgressionTools();
+    else if (draft.tipo === ITEM_TYPES.HOURLY) renderHourlyTools();
     else renderUnitTools();
   }
 
@@ -698,6 +951,7 @@ const openItemDrawer = ({
         onClick: () => {
           if (draft.tipo === typeId) return;
           const toProgression = typeId === ITEM_TYPES.PROGRESSION;
+          const toHourly = typeId === ITEM_TYPES.HOURLY;
           Object.assign(draft, convertItem(draft, /** @type {ItemType} */ (typeId)));
           renderTypeGroup();
           renderParams();
@@ -705,6 +959,7 @@ const openItemDrawer = ({
           renderGrid();
           renderPreview();
           if (toProgression) showToast('Valor base preenchido com o custo de Janeiro. Ajuste a base e adicione as progressões.');
+          if (toHourly) showToast('Informe os valores atual e novo da hora e adicione os profissionais com as horas semanais.');
         },
       }));
     });
@@ -759,6 +1014,23 @@ const openItemDrawer = ({
         return false;
       }
     }
+    if (draft.tipo === ITEM_TYPES.HOURLY) {
+      const calc = hourly();
+      const unnamed = calc.profissionais.findIndex((person) => !person.nome.trim());
+      if (unnamed >= 0) {
+        const field = /** @type {?HTMLInputElement} */ (params.querySelectorAll('.person-name')[unnamed]);
+        if (field) {
+          field.classList.add('is-invalid');
+          field.focus();
+        }
+        showToast('Dê um nome a cada profissional.', 'error');
+        return false;
+      }
+      if (calc.valorNovo < calc.valorAtual) {
+        showToast('O valor novo da hora deve ser maior ou igual ao valor atual.', 'error');
+        return false;
+      }
+    }
     return true;
   };
 
@@ -768,6 +1040,9 @@ const openItemDrawer = ({
     draft.justificativa = justificationInput.value.trim();
     if (draft.tipo === ITEM_TYPES.PROGRESSION) {
       progression().progressoes.forEach((driver) => { driver.nome = driver.nome.trim(); });
+    }
+    if (draft.tipo === ITEM_TYPES.HOURLY) {
+      hourly().profissionais.forEach((person) => { person.nome = person.nome.trim(); });
     }
     if (!validateDraft()) return;
     saveButton.disabled = true;
