@@ -12,8 +12,9 @@
  * - `fixo`: valor informado mês a mês;
  * - `headcount`: quantidade (pessoas/licenças) × valor unitário;
  * - `hora`: reajuste do valor/hora — horas do mês × (valor novo − valor atual);
- * - `progressao`: valor base mensal + Σ (quantidade × valor unitário) de cada progressão.
- * @typedef {'fixo'|'headcount'|'hora'|'progressao'} ItemType
+ * - `progressao`: valor base mensal + Σ (quantidade × valor unitário) de cada progressão;
+ * - `percentual`: base + % progressivo — valor base × (1 + percentual de aumento do mês / 100).
+ * @typedef {'fixo'|'headcount'|'hora'|'progressao'|'percentual'} ItemType
  */
 
 /**
@@ -21,8 +22,8 @@
  * @property {number} valor Custo final do mês (sempre recalculado nos tipos calculados).
  * @property {?number} hc Headcount (headcount) ou horas do mês, calculadas (hora). null nos demais tipos.
  * @property {?number} unitario Valor unitário (headcount) ou acréscimo por hora, calculado (hora). null nos demais.
- * @property {?number[]} qtd Quantidade de cada progressão (progressao) ou horas semanais de cada
- *   profissional (hora) no mês. null nos demais tipos.
+ * @property {?number[]} qtd Quantidade de cada progressão (progressao), horas semanais de cada
+ *   profissional (hora) ou [percentual de aumento sobre a base] (percentual) no mês. null nos demais tipos.
  */
 
 /**
@@ -52,7 +53,13 @@
  */
 
 /**
- * @typedef {(HourlyCalc|ProgressionCalc|null)} ItemCalc
+ * Parâmetros do base + % progressivo (o percentual de cada mês fica em `meses[].qtd[0]`).
+ * @typedef {Object} PercentCalc
+ * @property {number} base Valor base mensal sobre o qual o percentual incide.
+ */
+
+/**
+ * @typedef {(HourlyCalc|ProgressionCalc|PercentCalc|null)} ItemCalc
  */
 
 /**
@@ -83,7 +90,7 @@
  * @property {string} nome
  * @property {string} detalhe
  * @property {ItemType} tipo
- * @property {ItemCalc} calculo Parâmetros fixos do cálculo (hora e progressao); null nos demais.
+ * @property {ItemCalc} calculo Parâmetros fixos do cálculo (hora, progressao e percentual); null nos demais.
  * @property {number} ordem
  * @property {string} justificativa
  * @property {DecisionStatus} status

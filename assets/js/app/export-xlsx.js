@@ -13,7 +13,7 @@ import {
   itemMonthValues, itemYearTotal, sumItems, summarize, sortedCategories, itemsOfCategory, STATUS,
 } from '../core/model.js';
 import {
-  ITEM_TYPES, TYPE_META, isUnitPriced, monthCost,
+  ITEM_TYPES, TYPE_META, isUnitPriced, monthCost, monthPercent,
 } from '../core/calc.js';
 import { loadVendorScript } from './vendor-loader.js';
 import { downloadBlob, fileNameFor } from './download.js';
@@ -23,6 +23,7 @@ import { downloadBlob, fileNameFor } from './download.js';
 /** @typedef {import('../core/types.js').Category} Category */
 /** @typedef {import('../core/types.js').ProgressionCalc} ProgressionCalc */
 /** @typedef {import('../core/types.js').HourlyCalc} HourlyCalc */
+/** @typedef {import('../core/types.js').PercentCalc} PercentCalc */
 
 const STATUS_LABEL = Object.freeze({ aprovado: 'Aprovado', pendente: 'Em análise', recusado: 'Recusado' });
 const STATUS_COLOR = Object.freeze({ aprovado: 'FF0A7D1E', pendente: 'FF9A6700', recusado: 'FFB3261E' });
@@ -317,6 +318,24 @@ const writeMemoItem = (ws, start, category, item) => {
     return costRow + 2;
   }
 
+  if (item.tipo === ITEM_TYPES.PERCENT) {
+    const calc = /** @type {PercentCalc} */ (item.calculo);
+    const baseRow = r;
+    writeMemoRow(ws, baseRow, { label: 'Valor base (R$)', unit: calc.base, values: [] });
+    const pctRow = baseRow + 1;
+    writeMemoRow(ws, pctRow, {
+      label: '% de aumento sobre a base', values: item.meses.map((month) => monthPercent(month.qtd)), money: false,
+    });
+    const costRow = pctRow + 1;
+    writeMemoRow(ws, costRow, {
+      label: 'Custo (R$)',
+      values: months.map((letter, index) => formula(`ROUND($C$${baseRow}*(1+${letter}${pctRow}/100),2)`, costs[index])),
+      total: sumOf(costRow, costs.reduce((sum, value) => sum + value, 0)),
+    });
+    ws.getRow(costRow).font = { bold: true };
+    return costRow + 2;
+  }
+
   if (isUnitPriced(item.tipo)) {
     const meta = TYPE_META[item.tipo];
     const qtyRow = r;
@@ -378,7 +397,7 @@ const buildMemoSheet = (workbook, snapshot) => {
     views: [{ state: 'frozen', xSplit: 2, ySplit: HEADER_ROW }],
   });
   ws.columns = [34, 36, 15, 16, ...MONTHS_SHORT.map(() => 12)].map((width) => ({ width }));
-  writeTitle(ws, 'Memória de cálculo', 'Itens com headcount, reajuste do valor/hora ou base + progressão. Linhas "Custo" são fórmulas.');
+  writeTitle(ws, 'Memória de cálculo', 'Itens com headcount, reajuste do valor/hora, base + progressão ou base + % progressivo. Linhas "Custo" são fórmulas.');
   writeHeader(ws, HEADER_ROW, ['Item', 'Componente', 'Valor por unidade', 'Ano', ...MONTHS_SHORT]);
   let rowNumber = HEADER_ROW + 1;
   entries.forEach(({ category, item }) => { rowNumber = writeMemoItem(ws, rowNumber, category, item); });
